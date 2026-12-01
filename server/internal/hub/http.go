@@ -1654,11 +1654,11 @@ type client struct {
 	desktop bool
 	// device, role and kind: whose credential opened the connection (devicetokens.go); device is empty for the pairing token.
 	device, role, kind string
-	scopes       []string
-	expiresAt    time.Time
-	uiConnection string // hub-owned identity for targeted extension page transport
-	uiRequests   chan struct{}
-	uiManagers   map[string]bool
+	scopes             []string
+	expiresAt          time.Time
+	uiConnection       string // hub-owned identity for targeted extension page transport
+	uiRequests         chan struct{}
+	uiManagers         map[string]bool
 	// pushDevice: the app's id for pushes (register_phone's / register_desktop's device_id, PushRegistrar.deviceID in
 	// the app): while it is connected its app is open, and a phone draws its Live Activity itself (liveactivity.go), a
 	// desktop posts its own notifications (desktopOpen). Empty for an older app.
