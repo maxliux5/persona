@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import persona.core.designsystem.icons.PhIcon
@@ -224,6 +225,8 @@ fun DecisionDock(
     /** One line over the headline saying what the request waits for ("Waiting for your approval", #4883), as the web's
      *  and iOS's cards do; null draws the dock as before. Folded, the card is its header's line alone. */
     kicker: String? = null,
+    /** Optional top-edge grabber for resizing a lone unfolded pending card (#12306). */
+    grabber: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = PersonaTheme.palette
@@ -236,14 +239,18 @@ fun DecisionDock(
             if (!collapsed) kicker?.let { Text(it, style = type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 when (style) {
-                    AppStyle.Glass -> JStatusDot(Status.NeedsYou, size = 8.dp, breathes = false) // still, as iOS's panel icon
+                    AppStyle.Glass -> JIcon(kind.icon, null, size = Tokens.Size.badge, tint = palette.needsYou.dot, selected = true)
                     AppStyle.Brief -> JIcon(kind.icon, null, size = 18.dp, tint = palette.ink2)
                     AppStyle.Board -> JIcon(PhIcons.Hand, null, size = 18.dp, tint = palette.needsYou.dot, selected = true)
                 }
                 Spacer(Modifier.width(8.dp.dense))
                 // Folded, what it asks follows the title on the same line and gives way first (iOS `previewText`).
                 val previewShown = collapsed && !preview.isNullOrBlank()
-                val ink = if (style == AppStyle.Brief) palette.ink2 else palette.ink
+                val ink = when (style) {
+                    AppStyle.Glass -> palette.needsYou.text
+                    AppStyle.Brief -> palette.ink2
+                    AppStyle.Board -> palette.ink
+                }
                 Text(
                     if (!previewShown) AnnotatedString(headline) else buildAnnotatedString {
                         append(headline)
@@ -260,7 +267,9 @@ fun DecisionDock(
             }
         }
     }
+    val showGrabber = !collapsed && grabber != null
     val body: @Composable ColumnScope.() -> Unit = {
+        if (showGrabber) grabber?.invoke()
         header()
         if (!collapsed) { Spacer(Modifier.height(10.dp.dense)); content() }
     }
@@ -269,19 +278,21 @@ fun DecisionDock(
     when (style) {
         AppStyle.Glass -> Column(
             modifier.fillMaxWidth().padding(horizontal = Tokens.Space.m)
-                .floatingSurface(shape, accentEdge = palette.needsYou.dot.copy(alpha = 0.85f))
-                .padding(start = 18.dp.dense, end = 10.dp.dense, top = 10.dp.dense, bottom = 14.dp.dense).animateContentSize(PersonaTheme.motion.size()),
+                .floatingSurface(shape)
+                .padding(start = 18.dp.dense, end = 10.dp.dense, top = if (showGrabber) Tokens.Space.xs else 10.dp.dense, bottom = 14.dp.dense)
+                .animateContentSize(PersonaTheme.motion.size()),
         ) { Column(Modifier.padding(end = 8.dp.dense)) { body() } }
         AppStyle.Brief -> Column(
             modifier.fillMaxWidth().padding(horizontal = Tokens.Space.m)
                 .shadow(HomeTokens.composerShadow, shape, ambientColor = Color.Black.copy(alpha = HomeTokens.composerShadowAlpha), spotColor = Color.Black.copy(alpha = HomeTokens.composerShadowAlpha))
                 .clip(shape).background(palette.surface)
-                .padding(start = 20.dp.dense, end = 12.dp.dense, top = 16.dp.dense, bottom = 12.dp.dense).animateContentSize(PersonaTheme.motion.size()),
+                .padding(start = 20.dp.dense, end = 12.dp.dense, top = if (showGrabber) Tokens.Space.xs else 16.dp.dense, bottom = 12.dp.dense)
+                .animateContentSize(PersonaTheme.motion.size()),
         ) { Column(Modifier.padding(end = 8.dp.dense)) { body() } }
         AppStyle.Board -> Column(modifier.fillMaxWidth().padding(horizontal = Tokens.Space.m).clip(shape).background(palette.surface)
             .border(Tokens.Size.line, palette.line, shape).animateContentSize(PersonaTheme.motion.size())) {
             Box(Modifier.fillMaxWidth().height(Tokens.Size.bar).background(palette.needsYou.dot))
-            Column(Modifier.padding(start = 16.dp.dense, end = 8.dp.dense, top = 10.dp.dense, bottom = 10.dp.dense)) { Column(Modifier.padding(end = 8.dp.dense)) { body() } }
+            Column(Modifier.padding(start = 16.dp.dense, end = 8.dp.dense, top = if (showGrabber) Tokens.Space.xs else 10.dp.dense, bottom = 10.dp.dense)) { Column(Modifier.padding(end = 8.dp.dense)) { body() } }
         }
     }
 }
@@ -386,7 +397,8 @@ fun MarkerText(text: String, style: TextStyle, modifier: Modifier = Modifier) {
 
 /**
  * One answer to choose. The [recommended] one stands out by its label, icon and outline,
- * not a second solid action or a colored backing. A [multiSelect] option is read as a checkbox (ticked or not), otherwise as a
+ * not a second solid action or a colored backing; [recommendedText] names who recommends it when the default is not enough.
+ * A [multiSelect] option is read as a checkbox (ticked or not), otherwise as a
  * radio button; [position] ("current" of "total") is read after the label so a screen reader hears how many there are.
  * The label keeps to 2 lines and the [detail] to 3, unless [fullText] (a full-page view, where an option must be readable
  * in full before it is picked).
@@ -398,6 +410,7 @@ fun DecisionOption(
     modifier: Modifier = Modifier,
     detail: String? = null,
     recommended: Boolean = false,
+    recommendedText: String? = null,
     selected: Boolean = false,
     enabled: Boolean = true,
     multiSelect: Boolean = false,
@@ -408,7 +421,7 @@ fun DecisionOption(
     val type = PersonaTheme.type
     val style = PersonaTheme.style
     val shape = RoundedCornerShape(when (style) { AppStyle.Glass -> 18.dp.corner; AppStyle.Brief -> 16.dp.corner; AppStyle.Board -> 8.dp.corner })
-    val recommendedLabel = stringResource(R.string.designsystem_decision_recommended)
+    val recommendedLabel = recommendedText ?: stringResource(R.string.designsystem_decision_recommended)
     val separator = stringResource(R.string.designsystem_separator)
     val haptics = rememberHaptics()
     val spoken = position?.let { (current, total) ->
@@ -430,16 +443,43 @@ fun DecisionOption(
             .stableAlpha(if (enabled) 1f else 0.45f).padding(horizontal = 16.dp.dense, vertical = 10.dp.dense),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(label, style = type.label, color = ink, maxLines = if (fullText) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
-            detail?.let { Text(it, style = type.caption.copy(fontWeight = FontWeight.Normal), color = palette.ink2, maxLines = if (fullText) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis) }
+        var expanded by remember(label, detail, fullText) { mutableStateOf(false) }
+        var labelOverflow by remember(label, fullText) { mutableStateOf(false) }
+        var detailOverflow by remember(detail, fullText) { mutableStateOf(false) }
+        val showFull = fullText || expanded
+        Column(Modifier.weight(1f).animateContentSize(PersonaTheme.motion.size())) {
+            Text(
+                label,
+                style = type.label,
+                color = ink,
+                maxLines = if (showFull) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { if (!showFull) labelOverflow = it.hasVisualOverflow },
+            )
+            detail?.let {
+                Text(
+                    it,
+                    style = type.caption.copy(fontWeight = FontWeight.Normal),
+                    color = palette.ink2,
+                    maxLines = if (showFull) Int.MAX_VALUE else 3,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { result -> if (!showFull) detailOverflow = result.hasVisualOverflow },
+                )
+            }
+            if (!fullText && (labelOverflow || detailOverflow || expanded)) {
+                JTextButton(
+                    text = stringResource(if (expanded) R.string.designsystem_show_less else R.string.designsystem_show_full_text),
+                    onClick = { expanded = !expanded },
+                    modifier = Modifier.testTag("decision-option-expand"),
+                )
+            }
         }
         if (selected) { Spacer(Modifier.width(8.dp.dense)); JIcon(PhIcons.CheckCircle, null, size = 20.dp, tint = palette.accent, selected = true) }
         else if (recommended) {
             Spacer(Modifier.width(8.dp.dense))
             JIcon(PhIcons.Sparkle, null, size = 14.dp, tint = if (style == AppStyle.Board) palette.accent else ink, selected = true)
             Spacer(Modifier.width(3.dp.dense))
-            Text(stringResource(R.string.designsystem_decision_recommended), style = type.micro.copy(fontWeight = FontWeight.Bold), color = if (style == AppStyle.Board) palette.accent else ink, maxLines = 1)
+            Text(recommendedLabel, style = type.micro.copy(fontWeight = FontWeight.Bold), color = if (style == AppStyle.Board) palette.accent else ink, maxLines = 1)
         }
     }
 }

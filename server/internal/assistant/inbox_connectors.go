@@ -5,9 +5,12 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 // The inbox items of connectors (GitHub…): their things become items with one generic block the apps draw without
@@ -15,16 +18,28 @@ import (
 
 // InboxConnector is an item's thread in a connector, and how it is answered.
 type InboxConnector struct {
-	Thread   string `json:"thread"`
-	Label    string `json:"label,omitempty"`    // the row's tag: "Review requested"
-	URL      string `json:"url,omitempty"`      // the thread on the web, opened in the app
-	OpenURL  string `json:"open_url,omitempty"` // a link the system opens (sms:…), not the app
-	ReplyTo  string `json:"reply_to,omitempty"` // where a reply goes and who sees it
-	CanReply bool   `json:"can_reply,omitempty"`
+	Thread      string `json:"thread"`
+	Label       string `json:"label,omitempty"` // the row's tag: "Review requested"
+	URL         string `json:"url,omitempty"`   // the thread on the web, opened in the app
+	ThreadState string `json:"thread_state,omitempty"`
+	OpenURL     string `json:"open_url,omitempty"` // a link the system opens (sms:…), not the app
+	ReplyTo     string `json:"reply_to,omitempty"` // where a reply goes and who sees it
+	CanReply    bool   `json:"can_reply,omitempty"`
+	// Avatar is the thread's picture as its connector names it (InboxThing.Avatar: a media ref or an https address),
+	// kept, not listed. AvatarURL is what the apps load it from instead, listed only: the avatars route's path
+	// (extwire.AvatarURL, docs/protocol/protocol.md "Avatars"); without one they draw the initial. Both apart from the
+	// item's own Avatar (Feishu's URL).
+	Avatar    string `json:"avatar,omitempty"`
+	AvatarURL string `json:"avatar_url,omitempty"`
 	// RuleTier is the connector's tier for triage without a model.
 	RuleTier string `json:"rule_tier,omitempty"`
+	// OwnerAssigned preserves a source-verified responsibility card's sender-mute exception.
+	OwnerAssigned bool `json:"owner_assigned,omitempty"`
+	// Replay identifies an exact recovered move until ordinary activity advances the row.
+	Replay bool `json:"replay,omitempty"`
 	// Tags are what the thread is about (its repository, chat, sender…): what it can be muted by.
-	Tags []connector.Tag `json:"tags,omitempty"`
+	Tags         []connector.Tag             `json:"tags,omitempty"`
+	OwnerPromise *connectorwire.OwnerPromise `json:"owner_promise,omitempty"`
 }
 
 // settleConnector files the connector's open items its rules now leave out (made under older rules, a muted
@@ -72,10 +87,12 @@ func (s *Service) settleConnector(ctx context.Context, id string) []*InboxItem {
 }
 
 // applyConnector turns a connector's things into items, under b.mu: one open item per thread gathers its later
-// moves until it is done; a move after that starts a new item; a thing that is over closes its open item.
+// moves until it is done; an exact-ID recovery retains its selected moves separately. A move after done starts
+// a new item; a thing that is over closes its open item.
 func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThing, now time.Time) []*InboxItem {
 	var changed, renamed []*InboxItem
-	if name != "" {
+	scoped := b.batch != nil && b.batch.only != nil
+	if name != "" && !scoped {
 		// A connector renamed (a new localized name, say) renames its items too, not only the ones that move next.
 		for _, it := range b.items {
 			if it.Source == id && it.Connector != nil && it.AccountName != name {
@@ -85,17 +102,75 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			}
 		}
 	}
+	type move struct{ thread, last string }
+	selected := make(map[move]*InboxItem, len(things))
+	recoveredOpen := map[string]*InboxItem{}
+	for _, t := range things {
+		selected[move{t.Thread, t.Last}] = nil
+	}
+	b.each(func(it *InboxItem) {
+		if it.Source != id || it.Connector == nil || (!scoped && !it.Connector.Replay) {
+			return
+		}
+		thread := it.Connector.Thread
+		key := move{thread, it.Last}
+		if prior, ok := selected[key]; ok && (prior == nil || newerItem(it, prior)) {
+			selected[key] = it
+		}
+		if !scoped && it.DoneAt == nil {
+			if prior := recoveredOpen[thread]; prior == nil || newerItem(it, prior) {
+				recoveredOpen[thread] = it
+			}
+		}
+	})
 	index := b.threads(func(it *InboxItem) (string, bool) {
 		if it.Source != id || it.Connector == nil {
+			return "", false
+		}
+		if scoped {
+			if _, ok := selected[move{it.Connector.Thread, it.Last}]; ok {
+				return "", false // another selected move must not absorb this activity, even on a retry
+			}
+		}
+		if it.Connector.Replay && it.DoneAt == nil {
+			// An ordinary move must establish that it follows a recovered one before advancing it.
 			return "", false
 		}
 		return it.Connector.Thread, true
 	})
 	for _, t := range things {
 		open, done := index.openFor(t.Thread)
+		if exact := selected[move{t.Thread, t.Last}]; exact != nil {
+			if exact.Last != t.Last {
+				continue // ordinary activity already advanced this recovered row in the same batch
+			}
+			if exact.Connector.OwnerAssigned != t.OwnerAssigned || !slices.Equal(exact.Connector.Tags, t.Tags) ||
+				scoped && exact.DoneAt == nil && !exact.Connector.Replay {
+				b.roundWrite(exact)
+				exact.Connector.OwnerAssigned, exact.Connector.Tags = t.OwnerAssigned, t.Tags
+				if scoped && exact.DoneAt == nil {
+					exact.Connector.Replay = true
+				}
+				changed = append(changed, exact)
+			}
+			if exact.DoneAt != nil {
+				continue // recovery must not reopen an already handled selected activity
+			}
+			open, done = exact, nil
+		} else if scoped {
+			open = nil // only the exact selected message may be changed; keep the completed-thread guard
+		} else if recovered := recoveredOpen[t.Thread]; recovered != nil && recovered.DoneAt == nil &&
+			recovered.Connector.Replay && t.At.After(recovered.UpdatedAt) &&
+			(open == nil || newerItem(recovered, open)) &&
+			(done == nil || (t.Last != done.Last && t.At.After(done.UpdatedAt))) {
+			open = recovered
+		}
 		if t.Done != "" {
 			if open != nil && b.settleThing(open, t, now) {
-				changed = append(changed, open)
+				index.note(open)
+				if !containsItem(changed, open) {
+					changed = append(changed, open)
+				}
 			}
 			continue
 		}
@@ -107,6 +182,9 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 				b.roundWrite(open)
 				open.Count += moveCount(t)
 				fillConnectorItem(open, t)
+				b.setConnectorExternalPath(open, t)
+				b.replaceContextKeepingMergedMembers(open, open.Context)
+				index.note(open)
 				b.noteReceived(open, prev, nil)
 				if t.Tier != "" {
 					b.noteTriaged(open)
@@ -119,7 +197,18 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 				b.roundWrite(open)
 				setRuleTier(open, t)
 				b.noteTriaged(open)
-				changed = append(changed, open)
+				if !containsItem(changed, open) {
+					changed = append(changed, open)
+				}
+			}
+			// The thread's picture is the conversation's now, not a move's: a new one (or a connector that began to send
+			// one) shows on the open item at once. An older thing says nothing of it, as of the rest.
+			if av := thingAvatar(t); open.Connector != nil && open.Connector.Avatar != av && (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) {
+				b.roundWrite(open)
+				open.Connector.Avatar = av
+				if !containsItem(changed, open) {
+					changed = append(changed, open)
+				}
 			}
 			// Read elsewhere counts only for the item's newest move: an older thing read (a connector restarted after it
 			// moved the item to a later step it was not notified of) says nothing of whether that step was seen.
@@ -139,13 +228,19 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		if t.Read || now.Sub(t.At) > inboxWindow || done != nil && (done.Last == t.Last || !t.At.After(done.UpdatedAt)) {
 			continue
 		}
-		sum := sha1.Sum([]byte(t.Thread + "\n" + t.Last))
-		itemID := id + ":" + hex.EncodeToString(sum[:8])
+		itemID := connectorInboxItemID(id, t.Thread, t.Last)
 		if b.has(itemID) {
 			continue // this move started an item already (one handled since): adding it again would replace that item
 		}
 		it := &InboxItem{ID: itemID, Source: id, Account: id, AccountName: name, StartedAt: t.At, Count: moveCount(t)}
 		fillConnectorItem(it, t)
+		it.Connector.Replay = scoped
+		if t.OwnerPromise != nil {
+			it.Summary = t.Preview
+			it.Suggestion = &InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: t.Preview, At: now.UTC()}
+			it.SuggestSeq = 1
+		}
+		b.setConnectorExternalPath(it, t)
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
 			b.noteTriaged(it)
@@ -154,6 +249,9 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		b.add(id, it)
 		b.roundNew(it)
 		index.note(it)
+		if scoped {
+			selected[move{t.Thread, t.Last}] = it
+		}
 		changed = append(changed, it)
 	}
 	for _, it := range renamed {
@@ -162,6 +260,11 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		}
 	}
 	return changed
+}
+
+func connectorInboxItemID(source, thread, last string) string {
+	sum := sha1.Sum([]byte(thread + "\n" + last))
+	return source + ":" + hex.EncodeToString(sum[:8])
 }
 
 // settleThing ends an open item a thing says is over: the user's own reply in the source is recorded as such (and the
@@ -173,6 +276,9 @@ func (b *inboxBook) settleThing(open *InboxItem, t connector.InboxThing, now tim
 		return false
 	}
 	b.roundWrite(open)
+	if t.ThreadState != "" && open.Connector != nil {
+		open.Connector.ThreadState = t.ThreadState
+	}
 	if t.Done == connector.DoneReplied {
 		b.noteSelfReplied(open, now)
 		open.done(now, t.Done)
@@ -211,7 +317,8 @@ func fillConnectorItem(it *InboxItem, t connector.InboxThing) {
 	if rule == "" && t.Extra != nil && connector.Tier(t.Extra.RuleTier).Known() {
 		rule = connector.Tier(t.Extra.RuleTier) // its fallback (capability fallback): the model still sorts it first
 	}
-	it.Connector = &InboxConnector{Thread: t.Thread, Label: t.Label, URL: t.URL, OpenURL: t.OpenURL, ReplyTo: t.ReplyTo, CanReply: t.CanReply, RuleTier: string(rule), Tags: t.Tags}
+	it.Connector = &InboxConnector{Thread: t.Thread, Label: t.Label, URL: t.URL, ThreadState: t.ThreadState, OpenURL: t.OpenURL, ReplyTo: t.ReplyTo, CanReply: t.CanReply,
+		Avatar: thingAvatar(t), RuleTier: string(rule), OwnerAssigned: t.OwnerAssigned, Tags: t.Tags, OwnerPromise: t.OwnerPromise}
 	if where := whereOf(t.Tags); where != "" {
 		it.Where = where
 	}
@@ -220,10 +327,19 @@ func fillConnectorItem(it *InboxItem, t connector.InboxThing) {
 	}
 }
 
+// thingAvatar is the thing's picture the item keeps: none for a value that names none (extwire.AvatarUsable: empty,
+// past extwire.AvatarValueMost, an http:// address).
+func thingAvatar(t connector.InboxThing) string {
+	if !extwire.AvatarUsable(t.Avatar) {
+		return ""
+	}
+	return t.Avatar
+}
+
 // setRuleTier gives an item the tier its connector's rules decided: triage leaves it alone (it is triaged at this
 // move), the reason is the rule.
 func setRuleTier(it *InboxItem, t connector.InboxThing) {
-	it.Tier, it.Reason, it.TriagedAt = string(t.Tier), t.Why, it.Last
+	it.Tier, it.Reason, it.TriagedAt, it.TriageRev = string(t.Tier), t.Why, it.Last, inboxTriageRev
 	if it.Connector != nil {
 		it.Connector.RuleTier = string(t.Tier)
 	}
@@ -244,7 +360,7 @@ func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (alre
 	c := r.item
 	b := &s.inbox
 	b.mu.Lock()
-	sent := r.once.repeated(r.live, r.text)
+	sent := !suggestionSendOnly(ctx) && r.once.repeated(r.live, r.text)
 	b.mu.Unlock()
 	if sent {
 		return true, nil
@@ -252,7 +368,12 @@ func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (alre
 	if !c.Connector.CanReply {
 		return false, errCannotReply
 	}
-	if err = s.connectorReply(ctx, c.Source, connector.InboxReply{Thread: c.Connector.Thread, ItemID: c.ID, Last: c.Last, Text: r.text}, r.sendID); err != nil {
+	// A transport duplicate may be this manager's first delivered receipt.
+	// Only the local repeat above can skip sent/waiting bookkeeping.
+	if err = s.deliverInboxReply(ctx, r, func(ctx context.Context) error {
+		_, err := s.connectorReply(ctx, c.Source, connector.InboxReply{Thread: c.Connector.Thread, ItemID: c.ID, Last: c.Last, Text: r.text, Mentions: r.mentions}, r.sendID)
+		return err
+	}); err != nil {
 		return false, err
 	}
 	r.once.clientID = r.text

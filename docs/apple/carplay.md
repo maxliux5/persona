@@ -5,7 +5,7 @@ Talk with Persona in the car (full duplex, interrupt at any time). Siri is only 
 ## Using it
 
 - Tap Persona's icon in CarPlay, or tell Siri **Open Persona**: the app starts listening directly, without a button press first.
-- Tell Siri **Talk to Persona** (`TalkToPersonaIntent`): it starts the conversation if Persona is on the car's screen. If CarPlay is connected but another app (such as Maps) is on screen, it only says to open Persona on the car's screen first, without opening the microphone; without CarPlay, it explains that you must connect first (`CarPlayTalk`).
+- Tell Siri **Talk to Persona** (`TalkToPersonaIntent`): it starts the conversation if Persona is on the car's screen. If CarPlay is connected but another app (such as Maps) is on screen, it only says to open Persona on the car's screen first, without opening the microphone; without CarPlay, it calls Persona on the phone instead (#9290, `CarPlayTalk.callsOnThePhone`; `docs/apple/siri.md`, "Calling Persona"). While a call to Persona is already on the phone, the car's voice chat does not start (its screen, its Start, Siri's Talk to Persona): the car says "You're on a call with <name> on the phone", and the call goes on, through the car when the car is its audio (`docs/apple/calls.md`, "Nothing in the app ends a call"). Persona's own CarPlay scene exists only once Persona was opened on the car's screen since it launched, so without one the phone's audio route says whether a car is connected (`CarPlayVoicePresence.talkNow`, an output of type `carAudio`): a car is never taken for no car.
 - Screen buttons: **End / Interrupt / Continue**.
 - Leaving Persona's screen (for example switching to Maps) stops it: Apple requires the voice-control interface on screen during a voice conversation. Returning to Persona resumes the conversation.
 - It auto-starts once after connecting to CarPlay, and once each time it returns to the foreground (`CarPlayAutoStart`). Notification banners, Siri and the end of a phone call only deactivate / reactivate the interface, without reopening the microphone. After **End**, an idle stop, or ending because permission / a voice extension is missing, only **Continue** or Siri can start it again.
@@ -16,7 +16,7 @@ Talk with Persona in the car (full duplex, interrupt at any time). Siri is only 
 
 CarPlay is a thin shell around the shared engine (`CarPlayVoiceSession`):
 
-1. Resolve the assistant's main chat (`AppModel` or `IntentSupport` + `assistant()`) and the first `running` voice extension (`VoiceAvailability.pick`).
+1. Ensure the paired hub route (including configured SSH tunnels, local proxies, in-app tunnels, and fallback addresses) is ready through `AppModel.ensureRoute` / `keepingTunnels`, then resolve the assistant's main chat (`AppModel.assistantMain` or `assistant()` on that routed client) and the first `running` voice extension (`VoiceAvailability.pick`).
 2. `VoiceCalls.start(..., surface: .carPlay, deps: VoiceDeps.live`, with `mic` replaced by the non-prompting `CarPlayMicPermission`).
 3. The engine connects to `/api/v1/extensions/<id>/ws` through `extensionPath` (old hubs still use `/api/v1/plugins`), sends protocol 2's `start`, receives `ready`, then `PhoneVoiceAudio` handles the microphone and playback.
 
@@ -48,7 +48,7 @@ Do not enable before approval, or signing fails.
 
 1. Apply for the CarPlay voice-conversation entitlement on Apple's developer site (the CarPlay application page). After approval, enable it for Persona's App ID.
 2. Regenerate the release provisioning profile (`docs/operations/release.md`).
-3. Set `"app": {"carplay_voice": true}` in config.json, then run `python3 scripts/persona_config.py xcconfig`. It generates `apple/PersonaCarPlay.entitlements` (git-ignored) and makes Persona sign with it.
+3. Set `"app": {"carplay_voice": true}` in config.json, then run `python3 scripts/persona_config.py xcconfig`. It generates `apple/PersonaOptIn.entitlements` (git-ignored, shared with the other opt-in entitlements). `persona_config.py env` enables `apple/carplay-voice-entitlements.yml`, whose concrete path and entitlement property XcodeGen merges into the generated project; `release.sh` runs both configuration steps before generating the project.
 
 When disabled, Persona does not appear in CarPlay; everything else is unchanged.
 
@@ -63,7 +63,7 @@ When disabled, Persona does not appear in CarPlay; everything else is unchanged.
 
 - Simulator: Xcode › Open Developer Tool › Simulator, then I/O › External Displays › CarPlay (or the CarPlay Simulator app).
 - Without the entitlement, Persona does not appear in CarPlay.
-- Unit tests: `CarPlayVoiceScreenTests`, `CarPlayWiringSourceTests`, `CarPlayVoiceButtonsTests`; engine tests: `VoiceConversationTests` / `VoiceCallsTests`.
+- Unit tests: `CarPlayVoiceScreenTests`, `CarPlayVoiceSessionTests`, `CarPlayWiringSourceTests`, `CarPlayVoiceButtonsTests`; engine tests: `VoiceConversationTests` / `VoiceCallsTests`.
 
 ## Not implemented / deferred
 

@@ -126,7 +126,7 @@ func TestAssistantLauncherSwitchUsesDefault(t *testing.T) {
 	for _, tc := range []struct{ name, model string }{{"fast", "fast-default"}, {"configured-only", ""}, {"direct-messages", "direct-default"}} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := assistantLauncherFixture(t)
-			setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", Model: "old-model", Effort: "high", Runtime: proto.AssistantRuntimeAgentSDK})
+			setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude", Model: "old-model", Effort: "high", ConfigDir: assistantConfigDirLegacy})
 			raw, _ := json.Marshal(tc.name)
 			change, err := s.setLauncher(context.Background(), raw)
 			if err != nil {
@@ -138,12 +138,12 @@ func TestAssistantLauncherSwitchUsesDefault(t *testing.T) {
 			if _, err := change.apply(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			want := ModelBinding{Provider: "launcher." + tc.name, Runtime: proto.AssistantRuntimeAgentSDK}
+			want := ModelBinding{Provider: "launcher." + tc.name, ConfigDir: assistantConfigDirLegacy}
 			if got := modelRecordOf(t, s, "assistant").Binding; got != want {
 				t.Errorf("launcher switch retained the old model or effort: got=%+v want=%+v", got, want)
 			}
 			p := purposeOf(t, s, "assistant")
-			if p.Effective.Provider != "launcher."+tc.name || p.Effective.Model != tc.model || p.Effective.Effort != "" || p.Effective.Runtime != proto.AssistantRuntimeAgentSDK {
+			if p.Effective.Provider != "launcher."+tc.name || p.Effective.Model != tc.model || p.Effective.Effort != "" || p.Effective.ConfigDir != assistantConfigDirLegacy {
 				t.Fatalf("purpose after launcher switch: %+v", p)
 			}
 			t.Logf("GET model-config/purposes/assistant: override=%+v effective=%+v", p.Override, p.Effective)
@@ -151,7 +151,7 @@ func TestAssistantLauncherSwitchUsesDefault(t *testing.T) {
 			if err := s.applyModel(context.Background(), "assistant", params); err != nil {
 				t.Fatal(err)
 			}
-			if params["launcher"] != tc.name || params["model"] != nil || params["effort"] != nil || params["runtime"] != proto.AssistantRuntimeAgentSDK {
+			if params["launcher"] != tc.name || params["model"] != nil || params["effort"] != nil || params["runtime"] != nil {
 				t.Fatalf("start parameters did not use the new launcher's defaults: %v", params)
 			}
 		})
@@ -225,5 +225,34 @@ func TestAssistantLauncherMessagesProviderScope(t *testing.T) {
 	}
 	if change, err := s.setLauncher(context.Background(), json.RawMessage(`"restricted-messages"`)); err == nil || change != nil {
 		t.Fatalf("out-of-scope provider prepared a setting change: change=%+v err=%v", change, err)
+	}
+}
+
+// The main chat's picker default says when its model is only its launcher's own default (the purpose names none), so a
+// client names what a session started on it answers as; a purpose that names its model does not say so.
+func TestAssistantPickerDefaultSaysWhenItFollowsTheLauncher(t *testing.T) {
+	s, f, _ := modelService(t)
+	f.launcherList = []proto.Launcher{{Name: "claude", Source: "zshrc"}}
+	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gate", BaseURL: "https://gate.example.com", Model: "claude-opus-5-5"}})
+	read := func() map[string]any {
+		r := request(s, http.MethodGet, "/api/v1/machines/server/launchers?purpose=assistant", "")
+		if r.Code != http.StatusOK {
+			t.Fatalf("picker: %d %s", r.Code, r.Body.String())
+		}
+		var out struct {
+			Default map[string]any `json:"default"`
+		}
+		if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Default
+	}
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gate"})
+	if d := read(); d["model"] != "claude-opus-5-5" || d["model_source"] != "launcher" {
+		t.Fatalf("a launcher's own default = %v", d)
+	}
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gate", Model: "claude-opus-5-5"})
+	if d := read(); d["model"] != "claude-opus-5-5" || d["model_source"] != nil {
+		t.Fatalf("a purpose naming its model = %v", d)
 	}
 }

@@ -159,6 +159,49 @@ func (s *Service) originMadeMain(ctx context.Context, id string) error {
 	return err
 }
 
+// originNoted: the book has where conversation id on machine comes from, so this manager's assistant started it (the
+// start, or the backfill of one of its assistant rows). false while the book cannot be read.
+func (s *Service) originNoted(ctx context.Context, machine, id string) bool {
+	if id == "" {
+		return false
+	}
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return false
+	}
+	o := b.m[id]
+	return o != nil && (o.MachineID == "" || o.MachineID == machine)
+}
+
+// inboxOrigin reads the supervisor-eligibility fact from the origin book. known is false only when the book cannot be
+// read: a successful read without a record is non-Inbox and keeps ordinary-side behavior while asynchronous backfill
+// catches up.
+func (s *Service) inboxOrigin(ctx context.Context, machine, id string) (inbox, known bool) {
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return false, false
+	}
+	o := b.m[id]
+	return o != nil && o.Origin == OriginInbox && (o.MachineID == "" || s.sameMachine(machine, o.MachineID)), true
+}
+
+// taskOwnOrigin verifies that the saved destination belongs to an ordinary task conversation.
+func (s *Service) taskOwnOrigin(ctx context.Context, t Task) bool {
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return false
+	}
+	o := b.m[t.RunSessionID]
+	return o != nil && o.Origin == OriginTask && (o.Ref == "" || o.Ref == t.ID) &&
+		(o.MachineID == "" || o.MachineID == t.RunMachineID)
+}
+
 type shownOrigin struct{ origin, ref, machine, ext string }
 
 // conversationOrigins are the origins to show, by session id; false while they could not be read.

@@ -1,11 +1,16 @@
 package node
 
 import (
+	"cmp"
+	"fmt"
 	"log"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A resident node keeps its headless conversations when the hub's connection ends (docs/operations/hub-restart.md "Chats not interrupted: hosting by the resident node"):
@@ -19,18 +24,109 @@ import (
 // liveAssistants is every headless assistant this process runs, whichever Node it reports to (AssistantsBusy).
 var liveAssistants sync.Map // *assistantProc -> struct{}
 
-// AssistantsBusy: a conversation is answering or waiting on its background tasks or monitors; a resident node asked
-// to restart (SIGHUP, a deploy) waits until none is (cmd/personad runResident). Idle ones resume on the next message.
-func AssistantsBusy() bool {
-	busy := false
+// busyAssistant describes one live headless assistant blocking a resident reload or update.
+type busyAssistant struct {
+	id         string
+	busy       bool
+	compacting bool
+	tasks      int
+}
+
+func busyAssistants() []busyAssistant {
+	var out []busyAssistant
 	liveAssistants.Range(func(k, _ any) bool {
 		p := k.(*assistantProc)
 		p.mu.Lock()
-		busy = p.alive() && (p.busy || p.compacting || len(p.tasks) > 0)
+		if p.alive() && (p.busy || p.compacting || len(p.tasks) > 0) {
+			out = append(out, busyAssistant{
+				id:         p.id,
+				busy:       p.busy,
+				compacting: p.compacting,
+				tasks:      len(p.tasks),
+			})
+		}
 		p.mu.Unlock()
-		return !busy
+		return true
 	})
-	return busy
+	return out
+}
+
+func hasBusyBackgroundTasks(busy []busyAssistant) bool {
+	for _, b := range busy {
+		if b.tasks > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func busyIDSet(busy []busyAssistant) map[string]struct{} {
+	ids := make(map[string]struct{}, len(busy))
+	for _, b := range busy {
+		ids[b.id] = struct{}{}
+	}
+	return ids
+}
+
+func anyIDBusy(busy []busyAssistant, ids map[string]struct{}) bool {
+	for _, b := range busy {
+		if _, ok := ids[b.id]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// formatBusyAssistants returns a deterministic, privacy-safe summary of blocking conversations
+// (truncated conversation id and reason/task count only, never task descriptions or prompt text).
+func formatBusyAssistants(busy []busyAssistant) string {
+	sorted := append([]busyAssistant(nil), busy...)
+	slices.SortFunc(sorted, func(a, b busyAssistant) int {
+		if c := cmp.Compare(a.id, b.id); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.tasks, b.tasks); c != 0 {
+			return c
+		}
+		if a.busy != b.busy {
+			if a.busy {
+				return -1
+			}
+			return 1
+		}
+		if a.compacting != b.compacting {
+			if a.compacting {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	parts := make([]string, 0, len(sorted))
+	for _, b := range sorted {
+		var reasons []string
+		if b.busy {
+			reasons = append(reasons, "busy")
+		}
+		if b.compacting {
+			reasons = append(reasons, "compacting")
+		}
+		if b.tasks > 0 {
+			reasons = append(reasons, fmt.Sprintf("tasks=%d", b.tasks))
+		}
+		label := short(b.id)
+		if label == "" {
+			label = "unknown"
+		}
+		parts = append(parts, fmt.Sprintf("conv=%s (%s)", label, strings.Join(reasons, ", ")))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// AssistantsBusy: a conversation is answering or waiting on its background tasks or monitors; a resident node asked
+// to restart (SIGHUP, a deploy) waits until none is (cmd/personad runResident). Idle ones resume on the next message.
+func AssistantsBusy() bool {
+	return len(busyAssistants()) > 0
 }
 
 // keeperStopGrace is how long stopAndWait gives conversations to end on SIGTERM before it kills their process
@@ -45,7 +141,11 @@ func (k *assistantKeeper) stopAll() {
 	k.mu.Lock()
 	kept := k.procs
 	k.procs = map[string]*assistantProc{}
+	warm := k.cacheWarm
 	k.mu.Unlock()
+	if warm != nil {
+		warm.close()
+	}
 	procs := make([]*assistantProc, 0, len(kept))
 	for _, p := range kept {
 		procs = append(procs, p)
@@ -64,13 +164,17 @@ func stopAndWait(procs []*assistantProc) int {
 	var running []*assistantProc
 	for _, p := range procs {
 		p.stop()
-		if p.cmd != nil && p.cmd.Process != nil && p.exited != nil { // never started: nothing to wait for
+		if p.exited != nil && (p.runner != nil || p.cmd != nil && p.cmd.Process != nil) { // never started: nothing to wait for
 			running = append(running, p)
 		}
 	}
 	left := waitExited(running, keeperStopGrace)
 	for _, p := range left {
-		_ = osproc.StopGroup(p.cmd.Process.Pid, true)
+		if p.runner != nil {
+			_ = p.runner.signal(true)
+		} else {
+			_ = osproc.StopGroup(p.cmd.Process.Pid, true)
+		}
 	}
 	return len(waitExited(left, keeperKillWait))
 }
@@ -101,6 +205,7 @@ func waitExited(procs []*assistantProc, within time.Duration) (left []*assistant
 
 // assistantKeeper holds the conversations between two connections of a resident node.
 type assistantKeeper struct {
+	cacheWarm      *assistantCachePool
 	mu             sync.Mutex
 	procs          map[string]*assistantProc
 	recoveryOwners map[string]*Node              // each session's previous Node, holding its recovery under that Node's mu
@@ -108,6 +213,9 @@ type assistantKeeper struct {
 	unavailable    map[string]time.Time          // models a recovery found the gateway does not serve, by launcher
 	// gp is the process's gate proxy: the conversations kept hold their addresses at it (Node.gates, gateproxy.go).
 	gp *gateProxy
+	// larkCfg is deny-only command metadata handed to the next connection, never the previous connection's allow rules.
+	larkCfg     proto.AssistantLark
+	larkCfgKept bool
 }
 
 func newAssistantKeeper() *assistantKeeper {
@@ -119,8 +227,10 @@ func newAssistantKeeper() *assistantKeeper {
 func (k *assistantKeeper) keep(owner *Node, procs map[string]*assistantProc, recoveries map[string]*assistantTurnRecovery) (stop []*assistantProc) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	// handOverAssistants holds owner.mu. Preserve recognition of existing gate and CLI commands, but none of their allows.
+	k.larkCfg, k.larkCfgKept = denyAssistantLark(owner.larkCfg), true
 	for id, p := range procs {
-		if (p.agent == "claude" || p.agent == "codex") && p.alive() {
+		if (p.agent == "claude" || p.agent == "codex" || p.agent == traexAgent) && p.attributable() {
 			k.procs[id] = p
 			if recoveries[id] != nil {
 				k.recoveryOwners[id] = owner
@@ -178,7 +288,17 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 	k.recoveryOwners = map[string]*Node{}
 	fallbacks, unavailable := k.fallbacks, k.unavailable
 	k.fallbacks, k.unavailable = nil, nil
+	larkCfg, larkCfgKept := k.larkCfg, k.larkCfgKept
+	k.larkCfg, k.larkCfgKept = proto.AssistantLark{}, false
 	k.mu.Unlock()
+	if larkCfgKept {
+		n.mu.Lock()
+		n.larkCfg = larkCfg
+		n.larkCfgAt, n.larkCfgTryAt = time.Time{}, time.Time{}
+		n.larkCfgInvalid = true
+		n.larkCfgGen++
+		n.mu.Unlock()
+	}
 	if len(unavailable) > 0 {
 		n.mu.Lock()
 		if n.unavailable == nil {
@@ -202,7 +322,7 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 	var out []*assistantProc
 	var resume []adoptedFailure
 	for id, p := range kept {
-		if !p.alive() {
+		if !p.attributable() {
 			continue
 		}
 		previous := recoveryOwners[id]
@@ -230,20 +350,16 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 			}
 		}
 		n.mu.Lock()
-		p.owner.Store(n)
-		n.procs[id] = p
-		if p.cx != nil {
-			n.akeys[p.cx.key] = p
-		}
-		if r != nil {
-			if n.recoveries == nil {
-				n.recoveries = map[string]*assistantTurnRecovery{}
-			}
-			n.recoveries[id] = r
-		}
+		installed := n.installAdoptedLocked(id, p, r)
 		n.mu.Unlock()
+		if !installed && r != nil {
+			previous.recoveries[id] = r // left where it was, as for a process found dead before the handover
+		}
 		if previous != nil {
 			previous.mu.Unlock()
+		}
+		if !installed {
+			continue
 		}
 		out = append(out, p)
 		if pending != nil && r != nil {
@@ -254,6 +370,31 @@ func (k *assistantKeeper) adopt(n *Node) []*assistantProc {
 	n.adoptedFailures = append(n.adoptedFailures, resume...)
 	n.mu.Unlock()
 	return out
+}
+
+// installAdoptedLocked makes n the owner of a kept process and puts it in n's tables, with r its turn recovery (nil
+// for none), unless it has exited meanwhile: false then, and nothing of it is in n's tables. n.mu is held.
+//
+// The process may exit at any point of adopt. Its exit (detachReaped) marks it reaped before it reads its owner, and
+// this reads reaped after storing the owner: either this sees it reaped and leaves it out, or the exit sees n and takes
+// it out of n's tables once n.mu is free. A dead process never stays in n.procs or n.akeys, where its pid, once the
+// system gives it to another process, would name the conversation (localAssistantRoots).
+func (n *Node) installAdoptedLocked(id string, p *assistantProc, r *assistantTurnRecovery) bool {
+	p.owner.Store(n)
+	if !p.attributable() {
+		return false
+	}
+	n.procs[id] = p
+	if p.cx != nil {
+		n.akeys[p.cx.key] = p
+	}
+	if r != nil {
+		if n.recoveries == nil {
+			n.recoveries = map[string]*assistantTurnRecovery{}
+		}
+		n.recoveries[id] = r
+	}
+	return true
 }
 
 // adoptedFailure is a failed turn a handover carried, with its recovery and the result to resume it from.

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A planned stop (systemctl restart, a deploy, an update: SIGTERM) that the apps should not notice
@@ -21,7 +23,7 @@ func (h *Hub) beginStop() {
 	if h.stopping.Swap(true) {
 		return
 	}
-	b, _ := json.Marshal(map[string]any{"type": "hub_restarting", "back_in_ms": restartBackIn.Milliseconds()})
+	b, _ := json.Marshal(proto.NewHubRestartingEvent(restartBackIn))
 	h.mu.Lock()
 	clients := make([]*client, 0, len(h.clients))
 	for c := range h.clients {
@@ -73,6 +75,9 @@ func (h *Hub) rememberLiveText(machineID, sessionID, text string) {
 // under h.mu, as the deltas forwarded to subscribers are (toSubscribersWith): a clear forwarded between the read and the
 // queue reached the client before the text it cleared, which then stayed (#1966).
 func (h *Hub) sendLiveText(c *client, machineID, sessionID string) {
+	if h.conversationDeleted(machineID, sessionID) {
+		return
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if text := h.deltas[[2]string{machineID, sessionID}]; text != "" {

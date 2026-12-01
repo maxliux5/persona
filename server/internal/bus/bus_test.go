@@ -1,15 +1,18 @@
 package bus
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -97,6 +100,103 @@ func TestKeepaliveDropsADeafPeer(t *testing.T) {
 	}
 }
 
+func TestKeepaliveDropsOnlyAfterConsecutiveMissedPongs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		pings := 0
+		client := &http.Client{Transport: busPipeTransport(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+				OnPingReceived: func(context.Context, []byte) bool {
+					pings++
+					return pings == 2
+				},
+			})
+			if err != nil {
+				return
+			}
+			defer ws.CloseNow()
+			_, _, _ = ws.Read(ctx)
+		})}
+		ws, err := Dial(ctx, "http://hub.example.com", "test-token", client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.CloseNow()
+		ws.CloseRead(ctx)
+		start := time.Now()
+		if err := Keepalive(ctx, ws, time.Second, 250*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			t.Fatalf("keepalive returned %v (parent %v), want a pong timeout", err, ctx.Err())
+		}
+		synctest.Wait()
+		if pings != 4 {
+			t.Fatalf("keepalive ended after %d pings, want 4 (one success between misses)", pings)
+		}
+		if elapsed := time.Since(start); elapsed > 2500*time.Millisecond {
+			t.Fatalf("two consecutive misses took %s, want at most 2.5s with an immediate re-probe", elapsed)
+		}
+	})
+}
+
+// busPipeTransport runs a WebSocket upgrade over an in-memory pipe so synctest can advance both ends' timers.
+type busPipeTransport http.HandlerFunc
+
+func (h busPipeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	client, server := net.Pipe()
+	w := &busPipeWriter{ResponseRecorder: httptest.NewRecorder(), conn: server, ready: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer server.Close()
+		h(w, r)
+	}()
+	select {
+	case <-w.ready:
+		return &http.Response{StatusCode: w.Code, Header: w.Header().Clone(), Body: client}, nil
+	case <-done:
+		_ = client.Close()
+		return w.Result(), nil
+	}
+}
+
+type busPipeWriter struct {
+	*httptest.ResponseRecorder
+	conn  net.Conn
+	ready chan struct{}
+}
+
+func (w *busPipeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	close(w.ready)
+	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
+}
+
+type stalledBusUpgrade struct{}
+
+func (stalledBusUpgrade) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+func TestDialBoundsAStalledUpgrade(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := Dial(ctx, "https://hub.example.com", "test-token", &http.Client{Transport: stalledBusUpgrade{}})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				t.Fatalf("Dial returned %v (parent %v), want an upgrade deadline", err, ctx.Err())
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("Dial is still waiting for an upgrade response")
+		}
+	})
+}
+
 func TestEndpoint(t *testing.T) {
 	for _, c := range []struct{ hub, want string }{
 		{"http://hub.example:18660", "http://hub.example:18660/api/v1/bus"},
@@ -118,6 +218,9 @@ type fakeHub struct {
 	refuse atomic.Bool
 	plain  atomic.Bool // refuse with a 401 that says nothing about the token (not CodeTokenRevoked)
 	dials  atomic.Int32
+	// sick answers /api/v1/health with a 503; healths counts the health requests of a Go client (a probe).
+	sick    atomic.Bool
+	healths atomic.Int32
 	// compress accepts as the hub does (internal/hub/bus.go: permessage-deflate when the client offers it).
 	compress bool
 	mu       sync.Mutex
@@ -126,6 +229,18 @@ type fakeHub struct {
 }
 
 func (f *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == healthPath { // as the hub's: no credential, {"ok": true}
+		if strings.HasPrefix(r.UserAgent(), "Go-http-client/") { // the client's probe, not another program's port scan
+			f.healths.Add(1)
+		}
+		if f.sick.Load() {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"hub_id":"h"}`))
+		return
+	}
 	// Only the client's dials count: other programs on this machine probe local ports too (a node's port scan in
 	// another package's tests, user agent persona-ports), and one could land on this server's.
 	if r.URL.Path != Path || r.Header.Get("Authorization") == "" {

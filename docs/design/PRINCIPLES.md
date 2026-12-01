@@ -35,6 +35,10 @@ Complex capabilities sit behind settings or an advanced entry and open on reques
 - New advanced options default to off and live in Settings or an advanced group, not on the main chat or Agents screens.
 - Detail opens on request: tool execution stays one summary line (super rule 2); expert terms and raw values (model IDs, ports, paths, hub, node, MCP) appear only in the advanced area that needs them, or come with a plain explanation (`DESIGN_SYSTEM.md` section 5).
 - A new look is an opt-in style or theme color; the default style stays pixel-identical.
+- Web Labs is for temporary trials of real features or new implementations alongside the stable path. Each trial keeps
+  the stable default and a lossless rollback, with a linked issue to graduate or remove it. Shipped module switches
+  belong in Settings › General. Put permanent per-browser and advanced preferences in their owning category and keep
+  irreversible changes, internal debug controls and placeholder demos out of Labs. See [Labs](../web/web.md#labs).
 
 **How to check**: with the feature off, before / after screenshots of the primary screens are identical; the PR names where the option lives and that it is off by default.
 
@@ -44,7 +48,7 @@ The user can see, change and undo every behavior; what Persona shows can be expl
 
 - Every behavior-changing setting is visible in Settings with its current value; no hidden flag whose only switch is a chat command or a file.
 - Reversible actions offer Undo; irreversible ones confirm first, with a destructive-styled button and Cancel (`DESIGN_SYSTEM.md` section 4.4). An undo or rollback the user made sticks: no background job silently redoes it.
-- Background work stops things, it never removes what the user may still open: an Agent always runs in a terminal and keeps it after it stops; only the user closes a terminal (`docs/integrations/engines.md`, "Agents run in a terminal").
+- Background work stops things and keeps the terminal available. The user can close it by hand, turn on a close setting, or authorize closing the original tab of a particular task when it is accepted (`docs/integrations/engines.md`, "Agents run in a terminal").
 - When Persona or an Agent changes a setting for the user, it first says in plain words what changes, where and from when, waits for confirmation, records the change and offers a rollback (reference: model profile switch, `docs/assistant/model-profiles.md`). Every count or status can say what it counts.
 
 **How to check**: for each new setting the PR names where it is shown, how it is changed back, and, if an Agent can change it, the confirmation text and the rollback path (test or screenshot). Each new number has a one-line definition in the docs or in the UI.
@@ -56,8 +60,10 @@ Reuse the existing interaction, visual and data patterns; a new pattern needs a 
 - Pages use design-system components and tokens only (`DESIGN_SYSTEM.md` sections 2 and 3); the same action looks and sits the same on every screen and, where the platform allows, on iOS, Android and web (section 7).
 - One label, one definition: a number or state shown under the same name ("Not done", "Needs you") is computed by the same rule on every screen and platform, ideally by one shared function.
 - Moving or adding an entry point follows the place similar entries already use; a new component, pattern or definition goes into `DESIGN_SYSTEM.md` (or the module doc) with why the existing one did not fit.
+- Follow platform and industry conventions (HIG, Material, standard web patterns) and the user's mental model, never internal implementation structure. If a visual choice needs explanation to avoid confusion, redesign it.
+- Keep controls of the same conceptual domain in one predictable home rather than scattering or duplicating them across screens, and align sibling visuals by optical weight and baseline rather than nominal box size alone.
 
-**How to check**: the PR lists the components, patterns and definitions it reused; anything new links its reason in the updated doc. For counts: the same data shows the same number in every place that names it (test or side-by-side screenshots).
+**How to check**: the PR lists the components, patterns and definitions it reused; anything new links its reason in the updated doc. For counts: the same data shows the same number in every place that names it (test or side-by-side screenshots). Verify no unexplained departure from platform or industry conventions and that related controls live in one home.
 
 ## 5. Model and product are separate
 
@@ -66,6 +72,7 @@ Speed, model, persona and features are four separate settings; changing one neve
 - Model choice and speed live in model settings and profiles; product features never hard-code a model or rely on one model's quirks.
 - The avatar, theme color and interface style are independent (`docs/apple/persona.md`); the avatar does not pick a model, and switching models does not change the avatar or the UI.
 - Feature switches decide what Persona can do, not which model does it; switching profiles does not turn features on or off.
+- Keep primary visual identity stable and decoupled from mutable attributes: a main icon, title or visual anchor represents what the entity is, never its mutable configuration, underlying parameter or transient state. Express secondary attributes through subordinate metadata so switching settings never disguises the entity.
 
 **How to check**: the PR names which of the four it touches; a test or manual check shows that switching any other one leaves the change's behavior unchanged.
 

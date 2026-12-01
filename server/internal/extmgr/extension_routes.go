@@ -27,6 +27,7 @@ type ExtensionDetail struct {
 	ReadOnly        bool                       `json:"read_only,omitempty"` // hub.json's: changed there only
 	Form            *extension.Schema          `json:"form,omitempty"`
 	Config          json.RawMessage            `json:"config,omitempty"`
+	Revision        string                     `json:"revision,omitempty"`
 	Secrets         []ExtensionSecretView      `json:"secrets,omitempty"`
 	Permissions     []extension.PermissionLine `json:"permissions"`
 	// UI are the pages it draws, opened from its settings (plugin_page, and nav_page also on the main navigation;
@@ -68,6 +69,9 @@ type ExtensionSecretView struct {
 	Description string `json:"description,omitempty"`
 	Required    bool   `json:"required,omitempty"`
 	Set         bool   `json:"set"`
+	// List and EntryTitle associate a live entry secret with its list; Name is its stable entry/storage ID.
+	List       string `json:"list,omitempty"`
+	EntryTitle string `json:"entry_title,omitempty"`
 	// Hint is a set secret's last four characters, when its spec asks (hint "last4", #5906); never more of it.
 	Hint string `json:"hint,omitempty"`
 	// Reference: the secret holds a reference, not a value (secret_refs.go); never a hint then.
@@ -76,11 +80,39 @@ type ExtensionSecretView struct {
 
 // switched is the detail a switch answers, with what did not follow it (switchExtension).
 func (ps *extensions) switched(ctx context.Context, id string, warnings []string) ExtensionDetail {
-	d := ps.detail(ctx, ps.reg.Get(id))
+	d := ps.detail(ctx, ps.reg.Snapshot(id))
 	if len(warnings) > 0 {
 		d.Warnings = append(slices.Clone(d.Warnings), warnings...)
 	}
 	return d
+}
+
+func entryNetworkForm(form *extension.Schema, m *extension.Manifest) *extension.Schema {
+	if form == nil {
+		return nil
+	}
+	out := *form
+	out.Fields = slices.Clone(form.Fields)
+	for i := range out.Fields {
+		list := &out.Fields[i]
+		if !list.EntryList() || list.Items == nil {
+			continue
+		}
+		item := *list.Items
+		item.Fields = slices.Clone(list.Items.Fields)
+		list.Items = &item
+		for _, network := range m.Permissions.ConfiguredNetworks() {
+			if network.Malformed || network.List != list.Name {
+				continue
+			}
+			for j := range list.Items.Fields {
+				if list.Items.Fields[j].Name == network.Field {
+					list.Items.Fields[j].ClearsSecret = true
+				}
+			}
+		}
+	}
+	return &out
 }
 
 func (ps *extensions) detail(ctx context.Context, p *extension.Extension) ExtensionDetail {
@@ -88,6 +120,7 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 	l := ps.h.contextLang(ctx)
 	form := p.L10n.Schema(l, p.Schema)  // the form's text in the request's language (#897); p.Schema is shared
 	form = withoutIPhonePhones(p, form) // each iPhone's own consent, never set from a form (iphone.go)
+	form = entryNetworkForm(form, m)
 	d := ExtensionDetail{ExtensionView: ps.view(ctx, p), Publisher: m.Publisher, Homepage: m.Homepage, Origin: p.Record.Origin,
 		PreviousVersion: p.Record.PreviousVersion, ReadOnly: p.ReadOnly(), Form: form, Permissions: extension.ExplainWith(l, m, ps.reg.Config(p)),
 		Contributions: ps.contributionViews(p), Depends: ps.reg.DependenciesContext(ctx, m), ExtensionPack: m.ExtensionPack}
@@ -109,21 +142,26 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 		d.NodeMachines = m.Node.Machines
 		d.Form = nodeConfirmForm(l, form, m, d.Name)
 	}
-	for _, u := range ps.uiPlaces("", "") {
+	for _, u := range ps.localizeUI(l, ps.uiPlaces("", "")) {
 		if u.Extension == p.Record.ID && extension.FullPage(u.Placement) {
 			d.UI = append(d.UI, u)
 		}
 	}
 	if !p.ReadOnly() { // hub.json's settings may hold keys: never sent
-		d.Config = p.Record.Config
-		if len(d.Config) == 0 {
-			d.Config = json.RawMessage(`{}`)
+		d.Config, d.Revision = ps.reg.ConfigSnapshot(p)
+		if p.Record.Source == extension.SourceDev {
+			d.Revision = ""
 		}
 		set := ps.reg.SecretsSet(ctx, p)
 		var plain map[string]string // read when a secret is set: shown by its end, or a reference
-		for _, s := range m.Secrets {
-			if set[s.Name] && plain == nil {
+		loadPlain := func() {
+			if plain == nil {
 				plain, _ = ps.reg.Secrets(ctx, p.Record.ID)
+			}
+		}
+		for _, s := range m.Secrets {
+			if set[s.Name] {
+				loadPlain()
 			}
 			shown := p.L10n.Secret(l, s)
 			view := ExtensionSecretView{Name: s.Name, Title: shown.Title, Description: shown.Description, Required: s.Required, Set: set[s.Name]}
@@ -134,12 +172,54 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 			}
 			d.Secrets = append(d.Secrets, view)
 		}
+		if form != nil {
+			var config map[string]json.RawMessage
+			_ = json.Unmarshal(d.Config, &config)
+			for _, f := range form.EntryListFields() {
+				var entries []map[string]json.RawMessage
+				_ = json.Unmarshal(config[f.Name], &entries)
+				for _, entry := range entries {
+					var id string
+					if json.Unmarshal(entry["_id"], &id) != nil || id == "" {
+						continue
+					}
+					if set[id] {
+						loadPlain()
+					}
+					spec := *f.Secret
+					view := ExtensionSecretView{Name: id, Title: spec.Title, Description: spec.Description, Required: spec.Required,
+						Set: set[id], List: f.Name, EntryTitle: extensionEntryTitle(f, entry)}
+					if ref, ok := extension.ReferenceOf(plain[id]); ok {
+						view.Reference = ps.secretReferenceView(ctx, ref)
+					} else {
+						view.Hint = extension.SecretHint(spec, plain[id])
+					}
+					d.Secrets = append(d.Secrets, view)
+				}
+			}
+		}
 		d.SecretUsers = ps.secretUsers(ctx, p, l)
+		ps.h.volcDetail(ctx, p, &d) // its meetings switch is the assistant's choice (volc_extension.go)
 	}
 	if p.Full != nil && len(p.Full.SecretProviders()) > 0 { // a read-only provider's rules apply all the same
 		d.HandoffRules = ps.h.handoffRulesOf(ctx, p.Record.ID)
 	}
 	return d
+}
+
+func extensionEntryTitle(list extension.Field, entry map[string]json.RawMessage) string {
+	for pass := range 2 {
+		for _, field := range list.Items.Fields {
+			if pass == 0 && field.Name != "name" {
+				continue
+			}
+			var value string
+			if json.Unmarshal(entry[field.Name], &value) == nil && strings.TrimSpace(value) != "" {
+				return strings.TrimSpace(value)
+			}
+		}
+	}
+	return ""
 }
 
 // actorOr is actor, or def for the master token over loopback.
@@ -172,6 +252,25 @@ func readExtensionJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	return true
 }
 
+func (ps *extensions) writeConfigConflict(w http.ResponseWriter, r *http.Request, id string) {
+	type configState struct {
+		Config   json.RawMessage `json:"config"`
+		Revision string          `json:"revision"`
+	}
+	var current *configState
+	if p := ps.reg.Snapshot(id); p != nil && !p.ReadOnly() && p.Record.Source != extension.SourceDev {
+		var d ExtensionDetail
+		d.Config, d.Revision = ps.reg.ConfigSnapshot(p)
+		ps.h.volcDetail(r.Context(), p, &d)
+		current = &configState{Config: d.Config, Revision: d.Revision}
+	}
+	message := extension.ErrSettingsMoved.Error()
+	if i18n.FromRequest(r) != "" {
+		message = i18n.Localize(extension.ErrSettingsMoved, ps.h.requestLang(r))
+	}
+	writeCode(w, http.StatusConflict, "settings_moved", message, map[string]any{"current": current})
+}
+
 func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	h.extensionUIRoutes(api)
 	h.extensionImageRoutes(api)
@@ -185,6 +284,8 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	h.storageRoutes(api)
 	h.sandboxRoutes(api)
 	h.contributionRoutes(api)
+	h.offloadRoutes(api)
+	h.cloudRoutes(api)
 	h.declaredRoutes(api)
 	ps := func() *extensions { return h.extensions }
 	h.legacyExtensionRoutes(api, "/api/v1/plugins", "/api/v1/extensions")
@@ -245,6 +346,11 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		return false
 	}
 	api.HandleFunc("GET /api/v1/extensions/{id}/-/{$}", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
+		p = ps().reg.Snapshot(p.Record.ID)
+		if p == nil {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
 		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), p)))
 	}))
 	api.HandleFunc("PUT /api/v1/extensions/{id}/-/enabled", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
@@ -262,11 +368,29 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		writeExtensionJSON(w, r, detailOut(r, ps().switched(r.Context(), p.Record.ID, warnings)))
 	}))
+	api.HandleFunc("POST /api/v1/extensions/{id}/-/restart", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
+		if err := ps().restart(r.Context(), p, actor(r)); err != nil {
+			writeExtensionResponseError(w, r, http.StatusConflict, "disabled", err)
+			return
+		}
+		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), ps().reg.Snapshot(p.Record.ID))))
+	}))
 	api.HandleFunc("PUT /api/v1/extensions/{id}/-/config", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
 		var in struct {
-			Config json.RawMessage `json:"config"`
+			Config           json.RawMessage `json:"config"`
+			ExpectedRevision json.RawMessage `json:"expected_revision"`
 		}
 		if !readExtensionJSON(w, r, &in) {
+			return
+		}
+		reg := ps().reg
+		var revision string
+		if in.ExpectedRevision == nil {
+			// Older clients omit the draft revision during the rollout. Use the current revision to guard
+			// against changes while this request is checked and saved.
+			_, revision = reg.ConfigSnapshot(p)
+		} else if err := json.Unmarshal(in.ExpectedRevision, &revision); err != nil {
+			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
 			return
 		}
 		if p.Record.ID == imessageExtensionID { // one Mac only, the other named (imessage_extension.go)
@@ -286,15 +410,25 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			return
 		}
 		in.Config = kept
-		// Secrets bound to the old configuration go first (the voice extension's key, moved to another host:
-		// voice_extension.go); said in the answer, an error's too.
-		cleared, err := ps().reg.SetConfigClearing(r.Context(), p.Record.ID, in.Config, actor(r))
+		var meetings *bool
+		if isVolc(h.modules(), p) { // its meetings switch sets the assistant's choice and is not saved with it (volc_extension.go)
+			// Defer the separate choice until the config save is accepted.
+			in.Config, meetings = volcConfigDraft(in.Config)
+		}
+		// Only an opted-in full editor may change entry lists. An immediate save can explicitly preserve them while
+		// still receiving the opted-in detail; older full-config drafts always preserve the hub's current arrays.
+		preserveLists := r.URL.Query().Get("entry_lists") != "1" || r.URL.Query().Get("preserve_entries") == "1"
+		cleared, err := reg.SaveConfig(r.Context(), p.Record.ID, in.Config, actor(r), preserveLists, revision)
 		if err != nil {
 			var fe *extension.FieldError
 			if errors.As(err, &fe) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(map[string]any{"error": fe.Text(h.requestLang(r)), "code": "invalid_config", "field": fe.Path, "message": fe.MessageText(h.requestLang(r))})
+				return
+			}
+			if errors.Is(err, extension.ErrSettingsMoved) {
+				ps().writeConfigConflict(w, r, p.Record.ID)
 				return
 			}
 			if writeSettingsCheckError(w, r, err) {
@@ -320,10 +454,19 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			writeCode(w, status, code, summary, extra)
 			return
 		}
-		d := ps().detail(r.Context(), ps().reg.Get(p.Record.ID))
+		if err := h.setVolcMeetings(r.Context(), p, meetings); err != nil {
+			writeExtensionResponseError(w, r, http.StatusServiceUnavailable, "assistant_offline", err)
+			return
+		}
+		p = ps().reg.Snapshot(p.Record.ID)
+		if p == nil {
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+			return
+		}
+		d := ps().detail(r.Context(), p)
 		if len(cleared) > 0 {
 			d.SecretsCleared = cleared
-			if ps().isVoice(p) {
+			if ps().isVoiceProvider(p) {
 				d.Warnings = append(slices.Clone(d.Warnings), i18n.T(h.contextLang(r.Context()), "hub-voice_extension.key_cleared"))
 			}
 		}
@@ -445,24 +588,23 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	})
 	fromMarket := func(r *http.Request) func() bool {
 		return func() bool {
-			p := ps().reg.Get(r.PathValue("id"))
+			p := ps().reg.Snapshot(r.PathValue("id"))
 			return p != nil && extension.FromMarket(p.Record.Origin) != ""
 		}
 	}
 	api.HandleFunc("POST /api/v1/extensions/{id}/-/rollback", func(w http.ResponseWriter, r *http.Request) {
+		if ps := ps(); ps != nil {
+			ps.packageMu.Lock()
+			defer ps.packageMu.Unlock()
+		}
 		if !marketOr(w, r, fromMarket(r)) {
 			return
 		}
-		var left string // the version rolled back from
-		if cur := ps().reg.Get(r.PathValue("id")); cur != nil {
-			left = cur.Record.Version
-		}
-		p, err := ps().reg.Rollback(r.Context(), r.PathValue("id"), actorOr(r, "personad extension"))
+		p, err := h.rollbackExtension(r.Context(), r.PathValue("id"), actorOr(r, "personad extension"))
 		if err != nil {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "rollback_failed", err)
 			return
 		}
-		h.extensionUpgrades().rolledBackByUser(r.Context(), p.Record.ID, left)
 		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), p)))
 	})
 	// An installed package attached to its program running on its own, and back (extension.Registry.Attach): from this
@@ -474,6 +616,8 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		if !readExtensionJSON(w, r, &in) {
 			return
 		}
+		ps().packageMu.Lock()
+		defer ps().packageMu.Unlock()
 		p, err := ps().reg.Attach(r.Context(), r.PathValue("id"), in.Source, actorOr(r, "personad extension"))
 		if err != nil {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "attach_failed", err)
@@ -482,6 +626,8 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		writeExtensionJSON(w, r, detailOut(r, ps().detail(r.Context(), p)))
 	}))
 	api.HandleFunc("POST /api/v1/extensions/{id}/-/detach", owner(func(w http.ResponseWriter, r *http.Request) {
+		ps().packageMu.Lock()
+		defer ps().packageMu.Unlock()
 		p, err := ps().reg.Detach(r.Context(), r.PathValue("id"), actorOr(r, "personad extension"))
 		if err != nil {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "detach_failed", err)

@@ -1,6 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { t } from "../../i18n";
-import { Button, cx, EASE } from "../../ui/atoms";
+import { Button, Collapse, cx, EASE } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 
 export const settingsInputClass =
@@ -21,11 +21,31 @@ export function Group({ title, footer, children, right, anchor }: { title?: Reac
   );
 }
 
+/** "Advanced": folded by default. */
+export function Disclosure({ title, open, onToggle, children, badge }: { title: string; open: boolean; onToggle: () => void; children: React.ReactNode; badge?: string }) {
+  const panelId = useId();
+  return (
+    <div className="rounded-card bg-inset shadow-hairline">
+      <button type="button" onClick={onToggle} aria-expanded={open} aria-controls={panelId} className="touch-hit flex w-full items-center gap-2 px-3 py-2.5 text-left text-[12.5px] font-medium text-ink-2 hover:text-ink">
+        <Icon name="chevron" size={10} stroke={2.4} className="transition-transform duration-150" style={{ transform: open ? "none" : "rotate(-90deg)" }} />
+        <span className="whitespace-nowrap">{title}</span>
+        {badge && <span className="truncate text-[11px] font-normal text-ink-3">{badge}</span>}
+      </button>
+      <div id={panelId}>
+        <Collapse open={open} lazy>
+          <div className="flex flex-col gap-3 px-3 pt-1 pb-3">{children}</div>
+        </Collapse>
+      </div>
+    </div>
+  );
+}
+
 /** A host-owned settings area containing several cards (extension configuration, for example). */
-export function SettingsSection({ name, title, children }: { name: string; title: string; children: React.ReactNode }) {
+/** A section of an extension's page; `showTitle` false keeps its name for assistive technology only (#8853). */
+export function SettingsSection({ name, title, showTitle = true, children }: { name: string; title: string; showTitle?: boolean; children: React.ReactNode }) {
   return (
     <section data-extension-section={name} aria-label={title}>
-      <h2 className="mb-1.5 px-1 text-[12px] font-medium text-ink-3">{title}</h2>
+      {showTitle && <h2 className="mb-1.5 px-1 text-label font-medium text-ink-3">{title}</h2>}
       {children}
     </section>
   );
@@ -99,8 +119,9 @@ export function RowConfirm({ open, trigger, confirm, busy, onCancel, onConfirm }
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-/** `wrapHint`: the hint wraps onto more lines instead of being cut at one (a sentence that says what the row does). */
-export function Row({ label, hint, children, onClick, mono, icon, wrapHint, wrapValue, stackOnNarrow }: { label: React.ReactNode; hint?: React.ReactNode; children?: React.ReactNode; onClick?: () => void; mono?: boolean; icon?: IconName; wrapHint?: boolean; wrapValue?: boolean; stackOnNarrow?: boolean }) {
+/** `wrapHint`: the hint wraps onto more lines instead of being cut at one (a sentence that says what the row does).
+ *  `anchor`: the row's `data-settings-row`, where a settings search result (settings/search.ts) scrolls to. */
+export function Row({ label, hint, children, onClick, mono, icon, wrapHint, wrapValue, stackOnNarrow, anchor }: { label: React.ReactNode; hint?: React.ReactNode; children?: React.ReactNode; onClick?: () => void; mono?: boolean; icon?: IconName; wrapHint?: boolean; wrapValue?: boolean; stackOnNarrow?: boolean; anchor?: string }) {
   const body = (
     <>
       {icon && (
@@ -109,19 +130,19 @@ export function Row({ label, hint, children, onClick, mono, icon, wrapHint, wrap
         </span>
       )}
       <div className="min-w-0 flex-1">
-        <div className="truncate text-[13px] text-ink">{label}</div>
-        {hint && <div className={cx("mt-0.5 text-[11.5px] text-ink-3", wrapHint ? "leading-snug" : "truncate")}>{hint}</div>}
+        <div className="truncate text-meta text-ink">{label}</div>
+        {hint && <div className={cx("mt-0.5 text-submeta text-ink-3", wrapHint ? "whitespace-normal leading-snug" : "truncate")}>{hint}</div>}
       </div>
       {children !== undefined && <div className={cx("flex min-w-0 items-center gap-2 text-[12.5px] text-ink-2", wrapValue ? "max-w-1/2 shrink break-all" : "shrink-0", stackOnNarrow && "max-sm:w-full", mono && "font-mono")}>{children}</div>}
       {onClick && <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />}
     </>
   );
   return onClick ? (
-    <button type="button" onClick={onClick} className="flex w-full items-center gap-3 whitespace-nowrap px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11">
+    <button type="button" onClick={onClick} data-settings-row={anchor} className="flex w-full items-center gap-3 whitespace-nowrap px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11">
       {body}
     </button>
   ) : (
-    <div className={cx("flex gap-3 px-4 py-2.5", stackOnNarrow ? "flex-col items-stretch sm:flex-row sm:items-center" : "items-center")}>{body}</div>
+    <div data-settings-row={anchor} className={cx("flex gap-3 px-4 py-2.5", stackOnNarrow ? "flex-col items-stretch sm:flex-row sm:items-center" : "items-center")}>{body}</div>
   );
 }
 
@@ -137,22 +158,6 @@ export function RowFailed({ text, retry, onRetry }: { text: React.ReactNode; ret
   );
 }
 
-/** `animated`: crossfade tone changes (#2757). `wrap`: keep long explanatory chips inside a narrow row. */
-export function Pill({ children, tone, animated, wrap }: { children: React.ReactNode; tone?: "accent" | "green" | "red" | "orange"; animated?: boolean; wrap?: boolean }) {
-  return (
-    <span
-      style={animated ? { transitionTimingFunction: EASE } : undefined}
-      className={cx(
-        animated && "transition-[background-color,color,box-shadow] duration-300",
-        "inline-flex items-center rounded-full px-1.5 text-[11px] font-medium",
-        wrap ? "min-h-5 max-w-full whitespace-normal break-words py-0.5" : "h-5 shrink-0 whitespace-nowrap",
-        tone === "accent" ? "bg-accent-tint text-accent-ink" : tone === "green" ? "bg-green-tint text-green" : tone === "red" ? "bg-red-tint text-red" : tone === "orange" ? "bg-orange-tint text-orange" : "bg-inset text-ink-2 shadow-hairline",
-      )}
-    >
-      {children}
-    </span>
-  );
-}
-
-// The switch lives with the other atoms now (the chat's ultracode switch uses it too, #3428); settings pages keep importing it from here.
-export { Switch } from "../../ui/atoms";
+// The switch lives with the other atoms now (the chat's ultracode switch uses it too, #3428), and so does the pill (the idle
+// extension renderer uses it, and SettingsParts is not on the first screen); settings pages keep importing both from here.
+export { Pill, Switch } from "../../ui/atoms";

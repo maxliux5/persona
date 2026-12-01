@@ -20,6 +20,11 @@ type Submission struct {
 	Kind         string `json:"kind"`
 	OriginalText string `json:"original_text"`
 }
+
+// SubmissionApprovalClarification is created only by the hub after consuming a
+// one-time proof bound to an authenticated question on a prepared approval.
+const SubmissionApprovalClarification = "approval_clarification"
+
 type ShareAuthority struct {
 	Issuer     string `json:"issuing_authority"`
 	Machine    string `json:"machine_reference"`
@@ -27,6 +32,23 @@ type ShareAuthority struct {
 }
 type callerContextKey struct{}
 type shareAuthorityKey struct{}
+type ownerAnswerKey struct{}
+
+// WithOwnerAnswer carries a card answer's provenance from the authenticated hub bus to Devices.
+func WithOwnerAnswer(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownerAnswerKey{}, true)
+}
+
+func IsOwnerAnswer(ctx context.Context) bool {
+	ok, _ := ctx.Value(ownerAnswerKey{}).(bool)
+	return ok
+}
+
+// WithoutOwnerAnswer prevents a delegated answer or derived message from
+// inheriting the authenticated owner's card provenance.
+func WithoutOwnerAnswer(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownerAnswerKey{}, false)
+}
 
 func WithShareAuthority(ctx context.Context, a ShareAuthority) context.Context {
 	return context.WithValue(ctx, shareAuthorityKey{}, a)
@@ -78,11 +100,35 @@ type ShareExecution struct {
 type ShareResult struct {
 	Text string `json:"text"`
 }
+
+// PublicShareMessageID identifies one message inside a share. Snapshots and
+// ingestion mint it at random; publishing re-hashes it per share namespace, so
+// the same message never keeps one ID across shares. The zero value marks a
+// projected message whose public ID has not been assigned yet.
+type PublicShareMessageID string
+
+// Valid reports whether id is an assigned public message ID (non-empty).
+func (id PublicShareMessageID) Valid() bool { return id != "" }
+
+// PublicShareRole is the author of a PublicShareMessage: the user or the
+// assistant. Public pages render exactly these two values.
+type PublicShareRole string
+
+const (
+	PublicShareRoleUser      PublicShareRole = "user"
+	PublicShareRoleAssistant PublicShareRole = "assistant"
+)
+
+// Valid reports whether r is a defined PublicShareRole value.
+func (r PublicShareRole) Valid() bool {
+	return r == PublicShareRoleUser || r == PublicShareRoleAssistant
+}
+
 type PublicShareMessage struct {
-	ID        string           `json:"message_id"`
-	Role      string           `json:"role"`
-	Text      string           `json:"text"`
-	Execution []ShareExecution `json:"execution,omitempty"`
+	ID        PublicShareMessageID `json:"message_id"`
+	Role      PublicShareRole      `json:"role"`
+	Text      string               `json:"text"`
+	Execution []ShareExecution     `json:"execution,omitempty"`
 }
 
 // Frontier captures physical EOF separately from the last complete record. A row
@@ -122,3 +168,18 @@ type ShareProjection struct {
 	Omitted   int                      `json:"omitted_messages"`
 	Omissions []string                 `json:"omissions"`
 }
+
+type modeActorKey struct{}
+
+// WithModeActor carries display-only provenance from a trusted bus request.
+func WithModeActor(ctx context.Context, a *Actor) context.Context {
+	return context.WithValue(ctx, modeActorKey{}, a)
+}
+
+func ModeActorOf(ctx context.Context) *Actor {
+	a, _ := ctx.Value(modeActorKey{}).(*Actor)
+	return a
+}
+
+// AssistantModeActor identifies an internal assistant request in existing timeline clients.
+func AssistantModeActor() *Actor { return &Actor{Kind: "assistant", DeviceName: "Persona"} }

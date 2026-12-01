@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -96,7 +97,7 @@ func TestInboxDraftBeforeTheStartReturned(t *testing.T) {
 		it.Agent.SessionID = "session-r1"
 		h.inbox.mu.Unlock()
 	}()
-	if id, refused, _ := h.inboxDraft(context.Background(), "session-r1", "好的", "", nil); id != it.ID || refused != nil {
+	if id, refused, _ := h.inboxDraft(context.Background(), "session-r1", "好的", "", nil, it.Agent.ProcessingTurn); id != it.ID || refused != nil {
 		t.Fatalf("drafted on %q, refused %+v", id, refused)
 	}
 	if it.Agent.State != AgentDrafted || it.Agent.Draft != "好的" {
@@ -110,7 +111,7 @@ func TestInboxDraftBeforeTheStartReturned(t *testing.T) {
 	h.inbox.mu.Lock()
 	h.inbox.items[other.ID] = other
 	h.inbox.mu.Unlock()
-	if id, _, _ := h.inboxDraft(context.Background(), "session-nobody", "hi", "", nil); id != "" {
+	if id, _, _ := h.inboxDraft(context.Background(), "session-nobody", "hi", "", nil, ""); id != "" {
 		t.Fatal("a conversation no item gets drafted")
 	}
 }
@@ -124,16 +125,16 @@ func TestInboxDraft(t *testing.T) {
 	it.Agent = &InboxAgent{State: AgentRunning, SessionID: "s1", MachineID: "server", Task: "t"}
 	h.inbox.items[it.ID] = it
 
-	if id, _, _ := h.inboxDraft(ctx, "other", "hi", "", nil); id != "" {
+	if id, _, _ := h.inboxDraft(ctx, "other", "hi", "", nil, ""); id != "" {
 		t.Fatalf("drafted from a conversation that is not an inbox agent: %q", id)
 	}
 	// A change the item does not list is refused, and nothing is kept.
 	change := DocChange{Ref: "r1", Field: "状态", Value: "完成"}
-	if id, refused, _ := h.inboxDraft(ctx, "s1", "好了", "", []DocChange{change}); id != it.ID || refused == nil || *refused != change ||
+	if id, refused, _ := h.inboxDraft(ctx, "s1", "好了", "", []DocChange{change}, ""); id != it.ID || refused == nil || *refused != change ||
 		it.Agent.State != AgentRunning || it.Agent.Draft != "" {
 		t.Fatalf("a change the item does not offer: %q %v, agent %+v", id, refused, it.Agent)
 	}
-	if id, refused, _ := h.inboxDraft(ctx, "s1", "合了，MR 已经进主干", "agent_read 看到已合入", nil); id != it.ID || refused != nil {
+	if id, refused, _ := h.inboxDraft(ctx, "s1", "合了，MR 已经进主干", "agent_read 看到已合入", nil, ""); id != it.ID || refused != nil {
 		t.Fatalf("draft: %q %v", id, refused)
 	}
 	if a := it.Agent; a.State != AgentDrafted || a.Draft != "合了，MR 已经进主干" || a.Note != "agent_read 看到已合入" || a.DraftedAt == nil {
@@ -146,7 +147,7 @@ func TestInboxDraft(t *testing.T) {
 	h.inbox.mu.Lock()
 	h.inbox.items[doc.ID] = doc
 	h.inbox.mu.Unlock()
-	if id, refused, _ := h.inboxDraft(ctx, "s2", "好了", "", []DocChange{change}); id != doc.ID || refused != nil {
+	if id, refused, _ := h.inboxDraft(ctx, "s2", "好了", "", []DocChange{change}, ""); id != doc.ID || refused != nil {
 		t.Fatalf("a change the item offers: %q %v", id, refused)
 	}
 	if a := doc.Agent; a.State != AgentDrafted || len(a.Changes) != 1 || a.Changes[0] != change {
@@ -216,10 +217,12 @@ func TestInboxDefiniteStartError(t *testing.T) {
 	}{
 		{"no inbox machine", errNoInboxMachine, true},
 		{"no device", ErrNoDevice, true},
+		{"inbox launcher incompatible sentinel", errInboxLauncherIncompatible, true},
 		{"no machine code", &rpc.Error{Code: proto.CodeNoMachine}, true},
 		{"machine pending", &rpc.Error{Code: proto.CodeMachinePending}, true},
 		{"claude missing", &rpc.Error{Code: proto.CodeClaudeMissing}, true},
 		{"launcher missing", &rpc.Error{Code: proto.CodeLauncherMissing}, true},
+		{"launcher incompatible code", &rpc.Error{Code: proto.CodeLauncherIncompatible}, true},
 		{"node outdated", &rpc.Error{Code: proto.CodeNodeOutdated}, true},
 		{"deadline", context.DeadlineExceeded, false},
 		{"dropped", rpc.ErrDropped, false},
@@ -322,6 +325,47 @@ func TestInboxAgentStartRefusalFails(t *testing.T) {
 	if it.Agent.Error != "没能启动，未开始处理" {
 		t.Fatalf("error = %q", it.Agent.Error)
 	}
+}
+
+// An incompatible launcher refusal (either from manager pre-check or node RPC) fails immediately with zero retries
+// and an actionable localized reason instead of looping through backoff retries and reporting start_gave_up.
+func TestInboxAgentStartLauncherIncompatibleFailsFastWithoutRetry(t *testing.T) {
+	t.Run("manager fail-fast on inherited incompatible launcher", func(t *testing.T) {
+		h := agentHub(t)
+		h.f.mu.Lock()
+		h.f.zshrc = map[string][]proto.Launcher{
+			"server": {
+				{Name: "claude", Source: "zshrc", Agent: "claude"},
+				{Name: "agy", Source: "agy", Agent: "agy", Assistant: true, BuiltinCompanion: true, InboxPolicy: false},
+			},
+		}
+		h.f.mu.Unlock()
+		setModel(t, h.Service, "agent.new", ModelBinding{Provider: "launcher.agy"})
+		it := actionItem("x-incompat-mgr", time.Now())
+		it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
+		h.inbox.items[it.ID] = it
+		h.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
+		want := i18n.T(h.lang(context.Background()), "assistant-inbox_agent.launcher_incompatible")
+		if it.Agent.State != AgentFailed || it.Agent.Attempts != 1 || it.Agent.RetryAfter != nil || it.Agent.Error != want {
+			t.Fatalf("agent = %+v, want failed attempts=1 retryAfter=nil error=%q", it.Agent, want)
+		}
+		if h.f.sent() != 0 {
+			t.Fatalf("manager sent %d RPCs to node for incompatible launcher", h.f.sent())
+		}
+	})
+
+	t.Run("node CodeLauncherIncompatible refusal fails without retry", func(t *testing.T) {
+		h := agentHub(t)
+		h.f.failAssistant = &rpc.Error{Code: proto.CodeLauncherIncompatible, Message: "inbox handling requires compatible launcher"}
+		it := actionItem("x-incompat-node", time.Now())
+		it.Agent = &InboxAgent{State: AgentQueued, Task: "t"}
+		h.inbox.items[it.ID] = it
+		h.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
+		want := i18n.T(h.lang(context.Background()), "assistant-inbox_agent.launcher_incompatible")
+		if it.Agent.State != AgentFailed || it.Agent.Attempts != 1 || it.Agent.RetryAfter != nil || it.Agent.Error != want {
+			t.Fatalf("agent = %+v, want failed attempts=1 retryAfter=nil error=%q", it.Agent, want)
+		}
+	})
 }
 
 // An item filed (replied or done) while its start was in flight never comes back queued: the failed start marks it

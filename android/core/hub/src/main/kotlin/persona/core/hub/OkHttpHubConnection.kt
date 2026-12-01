@@ -9,6 +9,8 @@ import persona.core.contracts.api.*
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.*
@@ -90,6 +92,8 @@ class OkHttpHubConnection(
      * Asked per request; null for the mesh's hubs, which are not paired here.
      */
     private val access: (hubId: String) -> HubAccess? = { null },
+    /** GroupRuntime defers the first dial until its data and reconciliation collectors are installed. */
+    private val connectOnCreation: Boolean = true,
 ) : HubConnection, ConnectionDiagnosticsSource, AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val lock = Any()
@@ -120,6 +124,8 @@ class OkHttpHubConnection(
     override val currentHello = _currentHello.asStateFlow()
     private val _serverFeatures = MutableStateFlow<Set<String>>(emptySet())
     val serverFeatures = _serverFeatures.asStateFlow()
+    private val _imageLimits = MutableStateFlow(ImageLimitsTable.Standard)
+    val imageLimits = _imageLimits.asStateFlow()
     /** A pairing-owned consumer for phone calls, before typed event decoding. */
     @Volatile var phoneMessageHandler: ((JsonObject) -> Boolean)? = null
     private val _events = MutableSharedFlow<ServerEvent>()
@@ -163,12 +169,15 @@ class OkHttpHubConnection(
     val weakNetwork = _weakNetwork.asStateFlow()
     private val _diagnostics = MutableStateFlow(ConnectionDiagnostics())
     override val diagnostics = _diagnostics.asStateFlow()
+    private val _networkAvailable = MutableStateFlow(initialNetwork.available)
+    val networkAvailable = _networkAvailable.asStateFlow()
     /** The credential for the hub the current route reaches: its own token, else the group credential. */
     val token: String get() = ownerOf(_route.value).token
 
     @Volatile private var network = initialNetwork
     @Volatile private var foreground = true
     @Volatile private var socket: WebSocket? = null
+    private var socketDrop: (() -> Unit)? = null
     @Volatile private var mailbox: Channel<Signal>? = null
     /** Completed by [onWake] to cut a retry backoff short: the user is looking at hub content right now. */
     @Volatile private var retryWait: CompletableDeferred<Unit>? = null
@@ -181,6 +190,7 @@ class OkHttpHubConnection(
     /** When the published Online started being held back from a change (clock millis); null while nothing is held. */
     private var heldSince: Long? = null
     private val pingIds = AtomicLong()
+    private val timeoutClients = ConcurrentHashMap<Long, OkHttpClient>()
     private val policy = config.reconnectPolicy
     @Volatile override var lastHello: Hello? = null
         private set
@@ -199,7 +209,11 @@ class OkHttpHubConnection(
     /** Where the next socket resumes from: the stream and its last broadcast seen. */
     internal val resumePoint: Pair<String, Long>? get() = eventStream?.let { it to lastEventSeq.get() }
 
-    init { http.access = ::accessFor; updateDiagnostics { it }; reconnect() }
+    init {
+        http.access = ::accessFor
+        updateDiagnostics { it }
+        if (connectOnCreation) reconnect()
+    }
 
     /**
      * The service token a request to [url] carries: that of the paired hub one of whose HTTPS candidates has its origin,
@@ -370,21 +384,27 @@ class OkHttpHubConnection(
             }) }
         })
 
-    override fun reconnect() = synchronized(lock) {
-        if (closed || revoked) return@synchronized
-        val previous = runner
-        previous?.cancel()
-        socket?.cancel()
-        socket = null
-        clearRoute()
-        runner = scope.launch { previous?.join(); connectLoop() }
+    override fun reconnect() {
+        val toCancel: WebSocket?
+        synchronized(lock) {
+            if (closed || revoked) return
+            val previous = runner
+            previous?.cancel()
+            toCancel = socket
+            socket = null
+            clearRoute()
+            runner = scope.launch { previous?.join(); connectLoop() }
+        }
+        toCancel?.cancel()
     }
 
     fun updateNetwork(value: HubNetwork) {
         if (network == value) return
         network = value
+        _networkAvailable.value = value.available
         // A tunnel's connection was made on the network before: it is made again on this one.
         closeTunnels(forget = false)
+        http.evictConnections()
         reconnect()
     }
 
@@ -520,12 +540,39 @@ class OkHttpHubConnection(
         /** Longer than the client's 15 s, for answers the hub waits on a machine for (a CLI starting). */
         readTimeoutSeconds: Long? = null,
         sharingFence: HubSharingFence? = null,
+        allowNotModified: Boolean = false,
     ): Response {
+        val (call, owner) = prepareRequest(path, method, body, headers, expectedRoute, readTimeoutSeconds, sharingFence)
+        return checkedResponse(call.awaitResponse(buffered), owner, sharingFence, allowNotModified)
+    }
+
+    /** The call owns its body through validation and consumption, including cancellation after its headers. */
+    internal suspend fun <T> consumeStream(path: String, headers: Map<String, String>, consume: (Response) -> T): T {
+        val (call, owner) = prepareRequest(path, "GET", null, headers, null, null, null)
+        return try {
+            call.awaitConsumedResponse { response ->
+                // A 403 whose body cannot be read may still be a coded denial. On a streaming call an incomplete
+                // error response is a transport failure, never proof of an expired credential.
+                if (!response.isSuccessful) throw HubFailure.from(response, requireReadableBody = true)
+                consume(response)
+            }
+        } catch (failure: HubFailure) {
+            // The live owner records the result only after the callback has consumed and closed the response.
+            currentCoroutineContext().ensureActive()
+            if (!call.isCanceled()) recordRequestFailure(failure, owner)
+            throw failure
+        }
+    }
+
+    private suspend fun prepareRequest(
+        path: String, method: String, body: RequestBody?, headers: Map<String, String>,
+        expectedRoute: HubRoute?, readTimeoutSeconds: Long?, sharingFence: HubSharingFence?,
+    ): Pair<Call, Owner> {
         sharingFence?.requireCurrent()
         val selected = awaitRoute()
         if (expectedRoute != null && selected !== expectedRoute) throw HubFailure(HubError.NoNetwork)
         val owner = synchronized(lock) {
-            activeRoute().takeIf { it === selected } ?: throw HubFailure(HubError.NoNetwork)
+            if (activeRoute() !== selected) throw HubFailure(HubError.NoNetwork)
             routeOwner?.takeIf { it.first === selected }?.second ?: throw HubFailure(HubError.NoNetwork)
         }
         require(path.startsWith("/api/") && !path.contains('#')) { "Expected an API path" }
@@ -542,17 +589,31 @@ class OkHttpHubConnection(
         val request = Request.Builder().url(url).apply {
             headers.forEach { (name, value) -> header(name, value) }
         }.header("Authorization", "Bearer ${owner.token}").method(method, compatibleRequestBody(path, body)).build()
-        val client = readTimeoutSeconds?.let { http.client.newBuilder().readTimeout(it, java.util.concurrent.TimeUnit.SECONDS).build() } ?: http.client
-        val response = client.newCall(request).awaitResponse(buffered)
+        return clientForReadTimeout(readTimeoutSeconds).newCall(request) to owner
+    }
+
+    internal fun clientForReadTimeout(readTimeoutSeconds: Long?): OkHttpClient =
+        if (readTimeoutSeconds == null) http.client
+        else timeoutClients.computeIfAbsent(readTimeoutSeconds) { seconds ->
+            http.client.newBuilder().readTimeout(seconds, java.util.concurrent.TimeUnit.SECONDS).build()
+        }
+
+    private fun checkedResponse(
+        response: Response, owner: Owner, sharingFence: HubSharingFence?, allowNotModified: Boolean = false,
+    ): Response {
         try { sharingFence?.requireCurrent() } catch (error: Exception) { response.close(); throw error }
-        if (!response.isSuccessful) {
+        if (!response.isSuccessful && !(allowNotModified && response.code == 304)) {
             val error = response.use { if (sharingFence != null) sharingFailure(it) else HubFailure.from(it) }
-            // recordFailure owns revocation: it cancels the socket, clears the route and diagnostics. In a group only
-            // the hub that refused is dropped, and the connection moves on to the others.
-            if (error.kind == HubError.PairingExpired && recordFailure(error, owner)) reconnect()
+            recordRequestFailure(error, owner)
             throw error
         }
         return response
+    }
+
+    private fun recordRequestFailure(error: HubFailure, owner: Owner) {
+        // recordFailure owns revocation: it cancels the socket, clears the route and diagnostics. In a group only
+        // the hub that refused is dropped, and the connection moves on to the others.
+        if (error.kind == HubError.PairingExpired && recordFailure(error, owner)) reconnect()
     }
 
     /** Requests made while the first route is still being chosen (right after pairing, after a network change) wait for it. */
@@ -640,6 +701,10 @@ class OkHttpHubConnection(
         }
         _heartbeat.value = Heartbeat(20, 15)
         _currentHello.value = null
+        val dropRecorded = AtomicBoolean()
+        fun recordDrop() {
+            if (dropRecorded.compareAndSet(false, true)) persona.core.contracts.DevProbe.socket("dropped")
+        }
         val owner = ownerOf(selected)
         resumed = false
         val resumeFrom = resumePoint
@@ -649,6 +714,7 @@ class OkHttpHubConnection(
             authorized(socketUrl(selected.endpoint.baseUrl(), resumeFrom), owner).build(),
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    persona.core.contracts.DevProbe.socket("connected")
                     received()
                     val fingerprint = response.handshake?.peerCertificates?.firstOrNull()?.publicKey?.encoded?.let {
                         Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(it))
@@ -659,11 +725,21 @@ class OkHttpHubConnection(
                     messages.trySend(Signal.Open)
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    persona.core.contracts.DevProbe.frame {
+                        val type = runCatching {
+                            JsonCodec.parseToJsonElement(text).jsonObject["type"]?.jsonPrimitive?.contentOrNull ?: "unknown"
+                        }.getOrDefault("unknown")
+                        frame(type, text.toByteArray(Charsets.UTF_8).size.toLong())
+                    }
                     received()
                     messages.trySend(Signal.Text(text))
                 }
-                override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) { received() }
+                override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
+                    persona.core.contracts.DevProbe.frame("binary", bytes.size.toLong())
+                    received()
+                }
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    recordDrop()
                     synchronized(lock) {
                         ended = true
                         if (socket === webSocket) _currentHello.value = null
@@ -673,7 +749,9 @@ class OkHttpHubConnection(
                     webSocket.close(code, null)
                     messages.trySend(Signal.Failed(HubFailure(HubError.Transport, "WebSocket closed ($code): $reason")))
                 }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { recordDrop() }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    recordDrop()
                     synchronized(lock) {
                         ended = true
                         if (socket === webSocket) _currentHello.value = null
@@ -683,6 +761,7 @@ class OkHttpHubConnection(
                 }
             },
         )
+        socketDrop = ::recordDrop
         socket = ws
         mailbox = messages
         _weakNetwork.value = false
@@ -780,15 +859,30 @@ class OkHttpHubConnection(
                     reconnect()
                     break
                 }
-                // Only a candidate listed above the one in use can take over; the list's order is the order tried. Each
-                // gets the step it has alone in the race: one that answers later would lose the race to the one in use
-                // again, and the connection would start over at every recheck for nothing.
-                val candidates = usableEndpoints()
-                val position = candidates.indexOfFirst { endpointKey(it.url) == endpointKey(selected.endpoint.url) }
+                val currentRoutes = routes()
+                val candidates = currentRoutes.map { it.first }
+                val selectedKey = endpointKey(selected.endpoint.url)
+                val position = candidates.indexOfFirst { endpointKey(it.url) == selectedKey }
                 if (position < 0) {
                     messages.send(Signal.Failed(HubFailure(HubError.Transport)))
                     break
                 }
+                val centerCandidates = currentRoutes.filter { it.second.center }.map { it.first }
+                if (centerCandidates.isNotEmpty()) {
+                    val centerEndpoints = centerCandidates.map { endpointKey(it.url) }.toSet()
+                    // selectDirect() races center endpoints concurrently without list-order preference among them:
+                    // once directly connected to a healthy center endpoint, probing an earlier center candidate
+                    // would tear down a healthy WebSocket only for the concurrent race to pick the same one again.
+                    if (selectedKey in centerEndpoints) continue
+                    try { probeRoutes(centerCandidates, HubRouteSelector.STEP_MILLIS, centerEndpoints = centerEndpoints) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { continue }
+                    reconnect()
+                    break
+                }
+                // Only a candidate listed above the one in use can take over; the list's order is the order tried. Each
+                // gets the step it has alone in the race: one that answers later would lose the race to the one in use
+                // again, and the connection would start over at every recheck for nothing.
                 if (position == 0) continue
                 try { probeRoutes(candidates.take(position), HubRouteSelector.STEP_MILLIS) }
                 catch (cancelled: CancellationException) { throw cancelled }
@@ -870,6 +964,7 @@ class OkHttpHubConnection(
                             }
                             features = event.features.toSet()
                             _serverFeatures.value = features
+                            _imageLimits.value = event.imageLimits ?: ImageLimitsTable.Standard
                             if (!features.containsAll(config.requiredFeatures)) {
                                 throw HubFailure(HubError.Incompatible, retryable = false)
                             }
@@ -952,6 +1047,9 @@ class OkHttpHubConnection(
             recheck.cancel()
             syncing?.cancel()
             pingJob?.cancel()
+            // OkHttp's failure callback is asynchronous and the outer close also shuts down its dispatcher. Record
+            // this terminal socket locally before cancellation; the listener's later callback shares the same guard.
+            recordDrop()
             ws.cancel()
             messages.close()
             activity.close()
@@ -970,7 +1068,8 @@ class OkHttpHubConnection(
         // The language the app shows (docs/protocol/i18n.md "Protocol"): this socket's notices, and the user's language.
         put("locale", persona.core.contracts.ClientLanguage.tag)
         putJsonArray("features") {
-            (setOf("endpoints", "ws_notify", "app_ping", "elicitation", ProtocolCompatibility.CAPABILITY) + config.clientFeatures).forEach { add(it) }
+            (setOf("endpoints", "ws_notify", "app_ping", "elicitation", "approval_mirrors", persona.core.contracts.api.AgentMessageHoldFeature,
+                persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS, ProtocolCompatibility.CAPABILITY) + config.clientFeatures).forEach { add(it) }
         }
         if ("heartbeat" in features) {
             putJsonObject("heartbeat") {
@@ -983,7 +1082,7 @@ class OkHttpHubConnection(
     /** The socket's URL; with the stream and last broadcast seen, so the hub replays what was missed (#1574). */
     internal fun socketUrl(base: HttpUrl, resumeFrom: Pair<String, Long>?): HttpUrl =
         base.hubUrl("/api/v1/ws").newBuilder().apply {
-            addQueryParameter("features", "sessions_list,extension_ui_stream_v1,${ProtocolCompatibility.CAPABILITY}")
+            addQueryParameter("features", "sessions_list,sessions_hierarchy,extension_ui_stream_v1,approval_mirrors,${ProtocolCompatibility.CAPABILITY},${persona.core.contracts.generated.ExtensionHubCapability.TOOL_VIEWS}")
             resumeFrom?.let { (stream, seq) ->
                 addQueryParameter("event_stream", stream)
                 addQueryParameter("event_seq", seq.toString())
@@ -1109,6 +1208,7 @@ class OkHttpHubConnection(
         }
         val owner: Owner
         val remaining: Boolean
+        var toCancel: WebSocket? = null
         synchronized(lock) {
             if (revoked || closed) return false
             owner = refusedBy ?: attemptOwner ?: homeOwner()
@@ -1118,12 +1218,13 @@ class OkHttpHubConnection(
             if (remaining) {
                 _failure.value = error
                 updateDiagnostics { it.copy(lastDisconnectReason = error.message, lastAttemptFailure = endpointResultLabel(error.kind)) }
-                socket?.cancel()
+                toCancel = socket
                 socket = null
                 clearRoute()
                 publishState(if (network.available) ConnectionState.Connecting else ConnectionState.WaitingForNetwork)
             }
         }
+        toCancel?.cancel()
         if (!remaining) recordTerminal(error)
         notifyRevoked(owner)
         return remaining
@@ -1131,25 +1232,29 @@ class OkHttpHubConnection(
 
     private fun notifyRevoked(owner: Owner) = onMemberRevoked(owner.hubId.orEmpty(), owner.ownToken)
 
-    private fun recordTerminal(error: HubFailure) = synchronized(lock) {
-        if (revoked) return@synchronized
-        _failure.value = error
-        updateDiagnostics { it.copy(lastDisconnectReason = error.message, lastAttemptFailure = endpointResultLabel(error.kind)) }
-        // A socket that went silent was already gone for a long while: say so at once, unless the hub is restarting.
-        if (error.kind == HubError.Timeout && !policy.restarting(restartSince, clockMillis())) setState(ConnectionState.Connecting)
-        when (error.kind) {
-            HubError.PairingExpired -> {
-                revoked = true
-                runner?.cancel()
-                socket?.cancel()
-                socket = null
-                clearRoute()
-                publishState(ConnectionState.Revoked)
+    private fun recordTerminal(error: HubFailure) {
+        var toCancel: WebSocket? = null
+        synchronized(lock) {
+            if (revoked) return
+            _failure.value = error
+            updateDiagnostics { it.copy(lastDisconnectReason = error.message, lastAttemptFailure = endpointResultLabel(error.kind)) }
+            // A socket that went silent was already gone for a long while: say so at once, unless the hub is restarting.
+            if (error.kind == HubError.Timeout && !policy.restarting(restartSince, clockMillis())) setState(ConnectionState.Connecting)
+            when (error.kind) {
+                HubError.PairingExpired -> {
+                    revoked = true
+                    runner?.cancel()
+                    toCancel = socket
+                    socket = null
+                    clearRoute()
+                    publishState(ConnectionState.Revoked)
+                }
+                HubError.CertificateMismatch, HubError.HubMismatch -> publishState(ConnectionState.CertificateMismatch)
+                HubError.LocalNetworkPermission -> publishState(ConnectionState.NeedsLocalNetworkPermission)
+                else -> publishState(if (network.available) ConnectionState.Connecting else ConnectionState.WaitingForNetwork)
             }
-            HubError.CertificateMismatch, HubError.HubMismatch -> publishState(ConnectionState.CertificateMismatch)
-            HubError.LocalNetworkPermission -> publishState(ConnectionState.NeedsLocalNetworkPermission)
-            else -> publishState(if (network.available) ConnectionState.Connecting else ConnectionState.WaitingForNetwork)
         }
+        toCancel?.cancel()
     }
 
     /**
@@ -1200,18 +1305,61 @@ class OkHttpHubConnection(
         if (pendingState != null && !revoked && policy.surfaceFreshStart(clockMillis() - since)) setState(ConnectionState.Updating)
     }
 
+    /**
+     * Whether the connection is actively connecting, catching up, or holding Online in a reconnect grace on an
+     * available system network (#1574). False when explicitly offline, revoked, closed, or in a non-retryable error.
+     */
+    fun canWaitToSend(): Boolean = synchronized(lock) {
+        if (closed || revoked || !network.available) return@synchronized false
+        if (_failure.value?.retryable == false) return@synchronized false
+        val current = _state.value
+        val target = stateTarget
+        current in ConnectingOrOnlineStates && (pendingState == null || target in ConnectingOrOnlineStates)
+    }
+
+    /** Remaining milliseconds of the #1574 Online drop/restart grace window, or 0 when not holding Online. */
+    fun reconnectGraceRemainingMillis(): Long = synchronized(lock) {
+        if (!canWaitToSend() || _state.value != ConnectionState.Online) return@synchronized 0L
+        val now = clockMillis()
+        if (pendingState != null) {
+            if (stateTarget != ConnectionState.Connecting && stateTarget != ConnectionState.Updating) return@synchronized 0L
+            return@synchronized (stateDeadline - now).coerceAtLeast(0L)
+        }
+        policy.graceMillis(connecting = true, restarting = policy.restarting(restartSince, now))
+    }
+
+    /**
+     * How long (in milliseconds) a message aged [messageAgeMillis] keeps showing Sending while waiting for the route
+     * and catch-up to finish: the longer of the connection's #1574 Online drop/restart grace (8 s, or 30 s for a
+     * planned hub restart) and the message's own short connect grace ([ReconnectPolicy.sendConnectGraceMillis], 5 s)
+     * while actively connecting on an available network. Zero as soon as the system network is unavailable.
+     */
+    fun sendGraceRemainingMillis(messageAgeMillis: Long): Long = synchronized(lock) {
+        if (!canWaitToSend()) return@synchronized 0L
+        val reconnectGrace = reconnectGraceRemainingMillis()
+        val connectGrace = (policy.sendConnectGraceMillis - messageAgeMillis.coerceAtLeast(0L)).coerceAtLeast(0L)
+        maxOf(reconnectGrace, connectGrace)
+    }
+
     override fun close() {
+        val toCancel: WebSocket?
         synchronized(lock) {
             if (closed) return
             closed = true
+            _networkAvailable.value = false
+            // Record this socket's terminal event before its callback dispatcher is stopped. Otherwise the first drop
+            // can be delivered after a later diagnostics sink is installed, attributing an old socket to a new owner.
+            socketDrop?.invoke()
+            socketDrop = null
             runner?.cancel()
-            socket?.cancel()
+            toCancel = socket
             socket = null
             clearRoute()
             scope.cancel()
-            http.close()
-            closeTunnels(forget = false)
         }
+        toCancel?.cancel()
+        http.close()
+        closeTunnels(forget = false)
     }
 
     companion object {
@@ -1221,6 +1369,9 @@ class OkHttpHubConnection(
         const val TUNNEL_PROBE_MILLIS = 10_000L
         /** How long an address has to answer while the socket goes through a tunnel. */
         const val DIRECT_PROBE_MILLIS = 3_000L
+        private val ConnectingOrOnlineStates = setOf(
+            ConnectionState.Online, ConnectionState.Connecting, ConnectionState.Updating,
+        )
     }
 
     private sealed interface Signal {

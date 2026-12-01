@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // modelPurpose is purpose id as Settings › Model configuration shows it: what it is set to, what it runs on, and how that stands.
@@ -40,39 +42,79 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 		return p, err
 	}
 	p.InheritedFrom = inheritedLabel(s.requestCtxLang(ctx), p, base, from, providers)
+	if isExtensionPurpose(p.ID) && !readOnly {
+		p.Candidates = s.purposeCandidates(ctx, p.ID, r.Candidates, p.Effective)
+	}
 	if p.Kind == "api" {
 		p.MachineID = s.settings(ctx).MachineID // where a launcher picked for it runs (models_run.go)
 	}
 	stored := s.storedLaunchers(ctx)
+	var roomHere []ConfiguredLauncher // the assistant's computer's launchers as last seen: what each runs there
+	if p.ID == purposeMeetingRoom {
+		roomHere = s.roomLaunchers(ctx, p.MachineID, "", false)
+	}
 	p.Fields = []string{"provider", "model"}
 	p.ProviderIDs = []string{}
 	for _, v := range providers {
-		if s.modelProviderCompatible(p, v, stored) {
+		offered := s.modelProviderCompatible(p, v, stored)
+		if p.ID == purposeMeetingRoom { // Claude Code only, as the assistant's computer runs it (models_room.go)
+			here, ok := onRoomMachine(v, stored, roomHere)
+			offered = ok && s.modelProviderCompatible(p, here, stored)
+		}
+		if offered {
 			p.ProviderIDs = append(p.ProviderIDs, v.ID)
 		}
 		if v.ID == p.Effective.Provider {
 			if p.Effective.Model == "" {
 				p.Effective.Model = v.Model
 			}
-			if p.Kind == "api" && (v.API == "responses" || v.API == "messages" || v.API == "") {
+			if p.Kind == "api" && (v.API == "responses" || v.API == "messages" || v.API == "chat" || v.API == "") {
 				p.Fields = append(p.Fields, "effort")
 			}
 		}
 	}
-	if p.Kind == "launcher" {
-		p.Fields = append(p.Fields, "effort")
+	if p.Candidates != nil {
+		for _, provider := range s.candidateProviders(ctx, p.Effective.Provider) {
+			id := "launcher." + provider.Name
+			if slices.Contains(p.ProviderIDs, id) {
+				p.Candidates.DirectProviderIDs = append(p.Candidates.DirectProviderIDs, id)
+			}
+		}
 	}
-	if len(p.Runtimes) > 0 {
-		p.Fields = append(p.Fields, "runtime")
+	if p.Kind == "launcher" {
+		p.Fields = append(p.Fields, "effort", "permission_mode")
+	}
+	if len(p.ConfigDirs) > 0 {
+		p.Fields = append(p.Fields, "config_dir")
 	}
 	l := s.requestCtxLang(ctx)
 	p.Status = modelUnverified
-	if scope := s.purposeScopeStatus(ctx, l, p.Effective.Provider, p.MachineID); p.Kind == "launcher" && scope != "" {
+	if room := roomNotClaudeStatus(l, p, providers, stored, roomHere); room != "" {
+		p.Status = room // it follows a main chat on Codex, say: no room starts until a Claude Code launcher is picked here
+	} else if scope := s.purposeScopeStatus(ctx, l, p.Effective.Provider, p.MachineID); p.Kind == "launcher" && scope != "" {
 		p.Status = scope // the provider is out of the main chat's computer's scope: why it does not run there
-	} else if !slices.Contains(p.ProviderIDs, p.Effective.Provider) {
-		p.Status = mc(l, "status_provider_incompatible")
-		if p.Kind == "api" && strings.HasPrefix(p.Effective.Provider, "legacy.") && s.legacyModelConfig(ctx, p.Effective.Provider).BaseURL == "" {
-			p.Status = mc(l, s.noAPIStatus(ctx))
+	} else if !slices.Contains(p.ProviderIDs, p.Effective.Provider) && !s.purposeMachineOffers(ctx, p) {
+		// The provider list leaves out a runtime's launchers: one the machine's picker offers for this headless purpose
+		// is not incompatible (#11772). Distinguish genuine type/capability incompatibility from a compatible launcher
+		// that is merely absent on an offline or different machine.
+		typeCompatible, incompatible := s.purposeEffectiveCompatibility(ctx, p, providers, stored)
+		d, hasDevice := s.device(ctx, p.MachineID)
+		if p.Kind == "launcher" && typeCompatible && hasDevice && !d.Online {
+			p.Status = mc(l, "status_machine_offline")
+		} else if incompatible && p.ID == purposeAgent {
+			p.Status = s.inboxIncompatibleStatus(ctx, l, p, providers)
+			p.ProviderIncompatible = true
+		} else if incompatible && p.ID == purposeLarkAgent {
+			p.Status = s.larkAgentIncompatibleStatus(ctx, l, p, providers)
+			p.ProviderIncompatible = true
+		} else {
+			p.Status = mc(l, "status_provider_incompatible")
+			if incompatible && headlessPurpose(p) {
+				p.ProviderIncompatible = true
+			}
+			if p.Kind == "api" && strings.HasPrefix(p.Effective.Provider, "legacy.") && s.legacyModelConfig(ctx, p.Effective.Provider).BaseURL == "" {
+				p.Status = mc(l, s.noAPIStatus(ctx))
+			}
 		}
 	} else if p.Kind == "api" {
 		config, e := s.apiConfig(ctx, p.Effective)
@@ -119,13 +161,139 @@ func (s *Service) modelPurpose(ctx context.Context, id string, providers []Model
 			}
 		}
 	}
+	p.EffectiveResolved = s.resolvePurposeBinding(ctx, l, p, base, from, providers)
 	return p, nil
+}
+
+// purposeEffectiveCompatibility classifies an unoffered effective provider on p into:
+// - genuinely incompatible by type or capabilities (incompatible == true),
+// - type-compatible with p but absent from p.MachineID or waiting on an offline machine (typeCompatible == true),
+// - or missing/unknown (both false).
+func (s *Service) purposeEffectiveCompatibility(ctx context.Context, p ModelPurpose, providers []ModelProvider, stored []storedLauncher) (typeCompatible, incompatible bool) {
+	if p.Effective.Provider == "" {
+		return false, false
+	}
+	for _, v := range providers {
+		if v.ID == p.Effective.Provider {
+			if s.purposeProviderTypeCompatible(p, v, stored) {
+				return true, false
+			}
+			return false, true
+		}
+	}
+	name, ok := strings.CutPrefix(p.Effective.Provider, "launcher.")
+	if !ok || name == "" {
+		return false, false
+	}
+	if proto.IsExternalLauncher(name) {
+		return false, true
+	}
+	snapshot, _ := s.zshrcLaunchersLastSeen(ctx)
+	checkMachine := func(machineID string, seen []proto.Launcher) (found, compat bool) {
+		picker := s.pickerLaunchersSeen(withUnhidden(ctx, name), machineID, seen, false)
+		idx := slices.IndexFunc(picker, func(l ConfiguredLauncher) bool { return l.Name == name })
+		if idx < 0 {
+			return false, false
+		}
+		target := p
+		target.MachineID = machineID
+		return true, s.modelLauncherCompatible(target, picker[idx], stored)
+	}
+	checked := map[string]bool{}
+	if p.MachineID != "" {
+		checked[p.MachineID] = true
+		var seen []proto.Launcher
+		for _, m := range snapshot {
+			if m.MachineID == p.MachineID {
+				seen = m.Launchers
+				break
+			}
+		}
+		if found, compat := checkMachine(p.MachineID, seen); found {
+			return compat, !compat
+		}
+	}
+	sawAny := false
+	for _, m := range snapshot {
+		if checked[m.MachineID] {
+			continue
+		}
+		checked[m.MachineID] = true
+		if found, compat := checkMachine(m.MachineID, m.Launchers); found {
+			sawAny = true
+			if compat {
+				return true, false
+			}
+		}
+	}
+	for machineID := range s.hello(ctx).Models.Launchers {
+		if checked[machineID] {
+			continue
+		}
+		checked[machineID] = true
+		if found, compat := checkMachine(machineID, nil); found {
+			sawAny = true
+			if compat {
+				return true, false
+			}
+		}
+	}
+	if sawAny {
+		return false, true
+	}
+	return false, false
+}
+
+func (s *Service) launcherStatusLabel(ctx context.Context, machine, providerID string, providers []ModelProvider) string {
+	for _, v := range providers {
+		if v.ID == providerID {
+			return cmp.Or(v.Name, strings.TrimPrefix(v.ID, "launcher."), v.ID)
+		}
+	}
+	name, ok := strings.CutPrefix(providerID, "launcher.")
+	if ok {
+		snapshot, _ := s.zshrcLaunchersLastSeen(ctx)
+		if machine != "" {
+			for _, m := range snapshot {
+				if m.MachineID != machine {
+					continue
+				}
+				for _, l := range m.Launchers {
+					if l.Name == name {
+						return cmp.Or(l.DisplayName, l.Name)
+					}
+				}
+			}
+		}
+		for _, m := range snapshot {
+			for _, l := range m.Launchers {
+				if l.Name == name {
+					return cmp.Or(l.DisplayName, l.Name)
+				}
+			}
+		}
+	}
+	return cmp.Or(name, providerID)
+}
+
+func (s *Service) inboxIncompatibleStatus(ctx context.Context, l i18n.Lang, p ModelPurpose, providers []ModelProvider) string {
+	if p.Effective.Provider == "" {
+		return mc(l, "status_provider_incompatible")
+	}
+	return mc(l, "status_inbox_agent_incompatible", i18n.Args{"launcher": s.launcherStatusLabel(ctx, p.MachineID, p.Effective.Provider, providers)})
+}
+
+func (s *Service) larkAgentIncompatibleStatus(ctx context.Context, l i18n.Lang, p ModelPurpose, providers []ModelProvider) string {
+	if p.Effective.Provider == "" {
+		return mc(l, "status_provider_incompatible")
+	}
+	return mc(l, "status_lark_agent_incompatible", i18n.Args{"launcher": s.launcherStatusLabel(ctx, p.MachineID, p.Effective.Provider, providers)})
 }
 
 func (s *Service) modelConfigRoutes() {
 	s.handle("GET /api/v1/model-config", func(w http.ResponseWriter, r *http.Request) {
 		// Every purpose resolves against the same provider list and records: each key is read once (read-only).
-		ctx := withSettingsMemo(r.Context())
+		ctx := withSettingsMemo(withLocalDefaultProbe(r.Context()))
 		providers := s.modelProviders(ctx)
 		purposes := []ModelPurpose{}
 		for _, id := range modelConfigIDs {
@@ -145,6 +313,7 @@ func (s *Service) modelConfigRoutes() {
 			}
 			purposes = append(purposes, p)
 		}
+		s.addModelUsage(ctx, purposes)
 		apierr.WriteJSON(w, map[string]any{"purposes": purposes, "providers": providers})
 	})
 	detail := func(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +331,9 @@ func (s *Service) modelConfigRoutes() {
 		}
 		apierr.WriteJSON(w, map[string]any{"purpose": p, "providers": providers})
 	}
-	s.handle("GET /api/v1/model-config/purposes/{id}", detail)
+	s.handle("GET /api/v1/model-config/purposes/{id}", func(w http.ResponseWriter, r *http.Request) {
+		detail(w, r.WithContext(withLocalDefaultProbe(r.Context())))
+	})
 	s.handle("GET /api/v1/model-config/providers/{id}/models", s.providerModels)
 	// Both verbs keep sparse updates and the same revision-checked write path.
 	update := func(w http.ResponseWriter, r *http.Request) {
@@ -198,14 +369,25 @@ func (s *Service) modelConfigRoutes() {
 			apierr.Write(w, 409, errModelConflict)
 			return
 		}
-		if in.Runtime != nil && string(in.Runtime) != "null" && len(p.Runtimes) == 0 {
-			apierr.Write(w, 400, i18n.Err("assistant-models.err_runtime_assistant_only"))
+		if in.ConfigDir != nil && string(in.ConfigDir) != "null" && len(p.ConfigDirs) == 0 {
+			apierr.Write(w, 400, i18n.Err("assistant-models.err_config_dir_assistant_only"))
+			return
+		}
+		if in.PermissionMode != nil && string(in.PermissionMode) != "null" && p.Kind != "launcher" {
+			apierr.Write(w, 400, i18n.Err("assistant-models.err_permission_mode_launcher_only"))
 			return
 		}
 		b, err := patchModel(p.Override, in)
 		if err != nil {
 			apierr.Write(w, 400, err)
 			return
+		}
+		var candidates *candidateSetting
+		if in.Candidates != nil {
+			if candidates, err = s.patchCandidates(ctx, p, in.Candidates); err != nil {
+				apierr.Write(w, 400, err)
+				return
+			}
 		}
 		if p.Kind == "launcher" { // passed to an agent as --model: a model id (#1644)
 			if err := checkModelID(b.Model); err != nil {
@@ -232,7 +414,7 @@ func (s *Service) modelConfigRoutes() {
 				apierr.Write(w, 400, e)
 				return
 			}
-			if !messagesAPI(config.API) && config.API != "responses" {
+			if !messagesAPI(config.API) && config.API != "responses" && config.API != "chat" {
 				apierr.Write(w, 400, i18n.Err("assistant-models.err_api_effort"))
 				return
 			}
@@ -243,7 +425,7 @@ func (s *Service) modelConfigRoutes() {
 				return
 			}
 		}
-		if err = s.saveModelRecord(ctx, id, p.Revision, b); err != nil {
+		if err = s.writeModelRecord(ctx, id, p.Revision, b, candidates, in.Candidates != nil); err != nil {
 			status := 500
 			if errors.Is(err, errModelConflict) {
 				status = 409

@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/memtrim"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -61,13 +63,17 @@ func (h *Hub) forwardSend(w http.ResponseWriter, r *http.Request, id string) {
 var errSendInDoubt = i18n.Err("hub-bus_forward.send_in_doubt")
 
 // readRelayed reads r's body for the bus with io.ReadAll's results: the bytes to its end, or the error that stopped
-// the read (an *http.MaxBytesError past busHTTPLimit). A body whose Content-Length is known and within the limit is read
+// the read (an *http.MaxBytesError past the route's limit). A body whose Content-Length is known and within the limit is read
 // into one buffer of that size, where io.ReadAll grows buffers and copies them into one more (49 MB for a 22 MB
 // upload). Bytes past the Content-Length are read on as io.ReadAll reads them; a body that ends early is what it was.
 func readRelayed(w http.ResponseWriter, r *http.Request) ([]byte, error) {
-	body := http.MaxBytesReader(w, r.Body, busHTTPLimit)
+	limit := int64(busHTTPLimit)
+	if r.Method == http.MethodPost && (r.URL.Path == assistantwire.StarredImportPath || r.URL.Path == assistantwire.StarredImportPreviewPath) {
+		limit = assistantwire.StarredImportBodyMax
+	}
+	body := http.MaxBytesReader(w, r.Body, limit)
 	size := r.ContentLength
-	if size < 0 || size > busHTTPLimit {
+	if size < 0 || size > limit {
 		return io.ReadAll(body)
 	}
 	b := make([]byte, size)
@@ -128,6 +134,17 @@ func httpParams(req assistantwire.HTTPRequest) any {
 	}
 }
 
+func relayHTTPTimeout(pattern string) time.Duration {
+	switch pattern {
+	case assistantwire.RouteBackendWorkspacePrepare:
+		return assistantwire.BackendWorkspacePrepareTimeout(nodeproto.TaskWorkspaceMaxRepositories)
+	case assistantwire.RouteRepoMirrorSync:
+		return nodeproto.RepoMirrorEnsureSeconds*time.Second + time.Minute
+	default:
+		return 5 * time.Minute
+	}
+}
+
 func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send, admin bool) {
 	body, err := readRelayed(w, r)
 	if err != nil {
@@ -149,18 +166,30 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if p.Name != "" { // and which device: the manager records who switched a model profile
 		req.Header[assistantwire.DeviceNameHeader] = []string{p.Name}
 	}
+	delete(req.Header, assistantwire.DeviceIDHeader)
+	if devID := originDeviceID(r.Context()); devID != "" { // paired user device ID for turn-level connector call context
+		req.Header[assistantwire.DeviceIDHeader] = []string{devID}
+	}
+	delete(req.Header, assistantwire.PersonHeader)
+	if personSent(r.Context()) { // and whether a person's own app asks: what may change a held message (#10661)
+		req.Header[assistantwire.PersonHeader] = []string{"1"}
+	}
 	if admin {
 		req.Header[assistantwire.AdminHeader] = []string{"1"}
 	}
 	if p.Role == roleExtension && p.Extension != "" {
 		req.Header[assistantwire.ExtensionHeader] = []string{p.Extension}
 	}
+	req.ModeActor = modesActor(r.Context())
+	req.OwnerAnswer = devicewire.IsOwnerAnswer(r.Context())
+	req.ClarificationProof = clarificationRequestProof(r.Context())
 	req.HandoffApprover = handoffApproverOf(r.Context()) // only the resolve route's gate sets it (secret_handoff.go)
 	req.Human = humanStartOf(r.Context())                // only a new conversation's start sets it (assistant_link.go)
+	req.ReplyInput = assistantwire.ReplyInputOf(r.Context())
 	ctx := r.Context()
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 5*time.Minute)
+		ctx, cancel = context.WithTimeout(ctx, relayHTTPTimeout(r.Pattern))
 		defer cancel()
 	}
 	// What may change the manager's inbox: a merged list fetched while it is under way is not kept, and one kept from
@@ -200,6 +229,39 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		h.logf("bus: [%s] http.request %s %s: answered HTTP status %d, the app gets 502", id, r.Method, r.URL.Path, res.Status)
 		writeErr(w, http.StatusBadGateway, fmt.Errorf("the manager answered HTTP status %d", res.Status))
 		return
+	}
+	if err := h.acceptConversationDeletionReply(id, r, body, res); err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	if h.writeAssistantSearchReply(w, r, id, res) {
+		return
+	}
+	if path, ok := strings.CutPrefix(r.URL.Path, "/api/v1/assistant/conversations/"); ok {
+		if mid, sid := r.PathValue("mid"), r.PathValue("sid"); mid != "" && sid != "" {
+			if m := h.localMachine(mid); m != nil && h.machineOwner(m.cfg.ID) == id {
+				if _, known := m.session(sid); known {
+					w = &conversationResponseWriter{ResponseWriter: w, machine: m, id: sid, header: w.Header().Clone()}
+				}
+			}
+		} else {
+			sid, child, _ := strings.Cut(path, "/")
+			if sid != "" && (r.Method != http.MethodDelete || child != "") {
+				machines := h.machinesNow()
+				if r.Method == http.MethodGet && child == "delete-preview" {
+					// The same session ID on another computer has its own deletion state.
+					machines = []*Machine{h.localMachine(r.URL.Query().Get("machine_id"))}
+				}
+				for _, m := range machines {
+					if m != nil && h.machineOwner(m.cfg.ID) == id {
+						if _, known := m.session(sid); known {
+							w = &conversationResponseWriter{ResponseWriter: w, machine: m, id: sid, header: w.Header().Clone()}
+							break
+						}
+					}
+				}
+			}
+		}
 	}
 	for k, v := range res.Header {
 		if !hopHeaders[http.CanonicalHeaderKey(k)] {

@@ -1,16 +1,19 @@
 import Foundation
 import Observation
+import PersonaWire
 
 // A plugin's declarative UI (docs/extensions/extensions.md「Declarative UI」): the plugin sends a View made of a few fixed kinds of items, the
 // app draws them with its own design system (ExtensionViewRenderer) and sends the buttons back. Nothing of the plugin
 // runs here; its tones become the app's role colors, it gives no colors, sizes or icons.
 
-// The View, its components, actions and places are the schema's (apple/Shared/Generated/ExtensionWire.swift,
+// The View, its components, actions and places are the schema's (apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionWire.swift,
 // schema/extension/view.schema.json); what follows is how the app reads them.
 
 nonisolated extension ExtensionUIPlace: Identifiable {
     /// The extension that draws it: `extension` under /api/v1/extensions, `plugin` under the old path (#1844).
     var owner: String { self.extension?.isEmpty == false ? self.extension! : (plugin ?? "") }
+    /// Stable identity for lists containing slots from more than one extension.
+    var scopedID: String { owner + "/" + id }
     /// The extension's name (its entries say whose they are).
     var ownerName: String? { extensionName?.isEmpty == false ? extensionName : pluginName }
 
@@ -24,21 +27,20 @@ nonisolated extension ExtensionUIPlace: Identifiable {
 }
 
 nonisolated extension ExtensionUIContext {
-    #if os(macOS)
-    /// The frozen Mac app (docs/apple/mac.md) keeps the versions it reported before #827: new features skip it, so the
-    /// hub goes on turning newer components into ones it has always drawn.
-    static let pageVersion = 4
-    static let cardVersion = version
-    #else
-    /// The UI version a whole page of the app draws (`ExtensionPageView`): 4's code hosting (#2961), 5's code review
-    /// (#3136) and 6's pictures, controls, row actions, charts, tiles, fields and styles (#827).
-    static let pageVersion = 6
+    #if os(iOS)
+    /// The UI version a whole page of the app draws (`ExtensionPageView`): 8's columns (#9158), 9's gauge rings
+    /// (`ExtensionTiles.swift`), 10's native graph canvas (`ExtensionGraph.swift`, #9727), 11's 3D scene
+    /// (`ExtensionScene.swift`, #12544) and 12's interactive map (`ExtensionMap.swift`).
+    static let pageVersion = 12
 
-    /// The UI version the app's cards and sections draw (the Settings home's cards, a launcher's or a computer's
-    /// sections, an Inbox item's, the assistant's `persona-view`): 6 too, version 4–5's code components read-only
-    /// (`ExtensionCodeSummary`). Widgets, the watch and the system extensions keep `version` (Shared, 3): they draw
-    /// none of it.
-    static let cardVersion = 6
+    /// The UI version the app's cards and sections draw: the same components, with code components read-only and a
+    /// graph, 3D scene or map as a still preview which opens full screen. Widgets, the watch and the system extensions
+    /// keep `version` (Shared, 3): they draw none of it.
+    static let cardVersion = 12
+    #else
+    /// Other older surfaces keep the version they can actually draw.
+    static let pageVersion = 8
+    static let cardVersion = 8
     #endif
 
     /// This context for a whole page: the page's UI version.
@@ -57,7 +59,7 @@ nonisolated extension ExtensionUIContext {
 }
 
 nonisolated extension ExtensionChoice: Identifiable {
-    var id: String { value }
+    public var id: String { value }
     var label: String { title?.isEmpty == false ? title! : value }
 }
 
@@ -100,6 +102,9 @@ nonisolated extension ExtensionComponent {
         case .image(let c): c.key
         case .grid(let c): c.key
         case .carousel(let c): c.key
+        case .graph(let c): c.key
+        case .scene(let c): c.key
+        case .map(let c): c.key
         case .unknown: nil
         }
     }
@@ -134,6 +139,19 @@ nonisolated enum ExtensionSettingsLink {
     }
 }
 
+/// Manager-owned pages use HTTP rather than negotiating an extension stream.
+nonisolated enum ReservedExtensionUI {
+    static let paths = [SubscriptionsUI.id: SubscriptionsUI.path, HealthIntakeUI.id: HealthIntakeUI.path]
+
+    /// Whether `ext`'s pages are drawn over HTTP only, never the native page stream: the reserved pages above, and every
+    /// id that starts with "-", which no installed extension can have and a manager answers for (Dashboards' `-pages`,
+    /// #15017). The hub refuses the stream for them.
+    static func httpOnly(_ ext: String) -> Bool { paths[ext] != nil || reserved(ext) }
+
+    /// Whether `ext` is a reserved id: one that starts with "-", which no installed extension can have.
+    static func reserved(_ ext: String) -> Bool { ext.hasPrefix("-") }
+}
+
 extension APIClient {
     /// What enabled extensions draw at a placement (a launcher's section: only the extensions whose gateway it is).
     /// No placement: every slot's but launchers' sections (docs/extensions/extensions.md「UI slots」). Placements this app does not
@@ -149,11 +167,13 @@ extension APIClient {
                   values: [String: String]? = nil, manager: String? = nil, assistant: String? = nil) async throws -> ExtensionActionResult {
         let body = ExtensionUIRequest(context: context, state: state, action: action, values: values)
         let query = manager.map { ["manager": $0] } ?? [:]
-        // The source subscription pages (#2041) are the manager's own, drawn and pressed as an extension page; only they are
-        // told the assistant's name (#5278).
-        if ext == SubscriptionsUI.id {
-            let sent = SubscriptionsUI.Request(request: body, assistant: assistant)
-            return try JSON.decoder.decode(ExtensionActionResult.self, from: try await request("POST", SubscriptionsUI.path, query: query, body: sent))
+        if let path = ReservedExtensionUI.paths[ext] {
+            // Health belongs to the default manager even when the client explicitly names another one.
+            let client = ext == HealthIntakeUI.id ? self.manager(nil) : self
+            let scope = ext == HealthIntakeUI.id ? ["space": Session.healthSpace] : query
+            // Only subscriptions receive the assistant's name and their app-owned link capabilities.
+            let sent: any Encodable = ext == SubscriptionsUI.id ? SubscriptionsUI.Request(request: body, assistant: assistant) : body
+            return try JSON.decoder.decode(ExtensionActionResult.self, from: try await client.request("POST", path, query: scope, body: sent))
         }
         let path = extensionPath("/\(ext)/-/ui/\(ui)")
         return try JSON.decoder.decode(ExtensionActionResult.self, from: try await request("POST", path, query: query, body: body))
@@ -277,6 +297,10 @@ extension APIClient {
     private(set) var unsupported = false
     /// The control being used (its spinner), by action id.
     private(set) var running: String?
+    /// Only the newest foreground operation may replace this page or present navigation effects.
+    private(set) var generation = 0
+    @ObservationIgnored private var runningGeneration = 0
+    @ObservationIgnored private var tabSelectionGeneration = 0
     /// The fields' and segmented's values by name (a toggle "true" / "false"); a secret starts empty, whatever the
     /// extension sends.
     var values: [String: String] = [:]
@@ -296,6 +320,11 @@ extension APIClient {
     /// A refresh held back while busy is retried once the current operation ends; starting a request does not change the task key.
     private(set) var completedOperations = 0
     var group: String { deps.api()?.group ?? "" }
+    /// The page identity beneath a graph's component key. The graph hashes this before using it as a persistence key.
+    var graphPersistenceNamespace: String {
+        [deps.api()?.config.url.absoluteString ?? "", group, selectedManager ?? "", plugin, ui,
+         context.launcher ?? "", context.machine ?? "", context.item ?? "", initialState ?? ""].joined(separator: "\n")
+    }
 
     func invalidate() {
         invalidationVersion += 1
@@ -326,16 +355,16 @@ extension APIClient {
         self.initialManager = manager
         self.ui = ui
         // A whole page (`forPage()`) is told from a card or a section by the version it was given, before every model
-        // says what the app's renderer draws (both 6): only a page opens the native stream.
+        // says what the app's renderer draws (both 8): only a page opens the native stream.
         let isPage = context.uiVersion == ExtensionUIContext.pageVersion && (context.size == nil || context.size == "full")
         self.context = context.drawnByApp()
         self.initialState = state
         self.depth = depth
         self.deps = deps
         ExtensionUIRegistry.shared.add(self)
-        #if os(iOS) || os(macOS)
-        // The source subscription pages (#2041) are the manager's, drawn over HTTP only.
-        if isPage, plugin != SubscriptionsUI.id, let connection = deps.connection() {
+        #if os(iOS)
+        // Reserved pages belong to the manager and are drawn over HTTP only.
+        if isPage, !ReservedExtensionUI.httpOnly(plugin), let connection = deps.connection() {
             let stream = ExtensionPageStream(connection: connection, owner: plugin, contribution: ui,
                                              context: context, state: state ?? "", manager: manager)
             self.stream = stream
@@ -353,9 +382,9 @@ extension APIClient {
             }
             stream.onFailure = { [weak self] _ in self?.error = String(localized: "Couldn't Load This Page") }
             stream.onLegacy = { [weak self] in Task { await self?.load() } }
-            stream.resolveHostConfirmation = { [weak self] id in
+            stream.resolveHostConfirmation = { [weak self] interaction in
                 guard let self, let api = self.deps.api() else { throw ExtensionStreamJSON.Failure.unsupported }
-                _ = try await api.resolve(id, Resolution(allow: true))
+                _ = try await api.resolve(interaction.id, Resolution(allow: true), occurrence: interaction.createdAtWire)
             }
         }
         #endif
@@ -375,21 +404,26 @@ extension APIClient {
             }
             if stream.supported == true { stream.refresh(); return }
         }
-        guard !loading else { return }
+        guard !loading, running == nil else { return }
+        generation += 1
+        let requestGeneration = generation
         loading = true
         defer { loading = false; completedOperations += 1 }
         do {
             let r = try await call(nil, values: nil)
+            guard generation == requestGeneration, !Task.isCancelled else { return }
             failedStatus = nil
             show(r.view)
             if r.view == nil { error = String(localized: "The extension returned nothing") }
         } catch let e as APIError where Self.isUnsupported(e) || (context.machine != nil && e.status == 404) {
             // A machine's section the hub says is not there (404: no such machine, or not the extension's business)
             // is not drawn at all.
+            guard generation == requestGeneration else { return }
             unsupported = true
             error = nil
             failedStatus = e.status
         } catch {
+            guard generation == requestGeneration else { return }
             self.error = error.localizedDescription
             failedStatus = (error as? APIError)?.status
         }
@@ -441,13 +475,25 @@ extension APIClient {
     /// Uses a button or row (asked first by the page when it has `confirm`). A `push` opens its page without asking the
     /// extension; otherwise a new view replaces this one, and nothing in the answer draws it again.
     func perform(_ action: ExtensionAction, with chosen: [String: String] = [:]) async -> Outcome {
+        await perform(action, with: chosen, navigation: false)
+    }
+
+    /// Keep the public controller protocol entry point unchanged; only native navigation can supersede an HTTP action.
+    private func perform(_ action: ExtensionAction, with chosen: [String: String], navigation: Bool) async -> Outcome {
         if let push = action.push, stream == nil || stream?.supported == false {
+            generation += 1
             if depth < Self.maxDepth { pushed = push }
             return Outcome()
         }
-        guard running == nil else { return Outcome() }
+        guard running == nil || (navigation && (stream == nil || stream?.supported == false)) else { return Outcome(cancelled: true) }
+        generation += 1
+        let requestGeneration = generation
+        runningGeneration = requestGeneration
         running = action.id
-        defer { running = nil; completedOperations += 1 }
+        defer {
+            if runningGeneration == requestGeneration { running = nil }
+            completedOperations += 1
+        }
         if let stream, stream.supported != false {
             do {
                 let sent = (action.submit == true ? submitted : [:]).merging(chosen) { _, c in c }
@@ -468,11 +514,14 @@ extension APIClient {
             let sent = (action.submit == true ? submitted : [:]).merging(chosen) { _, c in c }
                 .merging(action.values ?? [:]) { _, own in own }
             let r = try await call(action.id, values: sent.isEmpty ? nil : sent)
-            return await take(r) { running = nil }
+            guard generation == requestGeneration, !Task.isCancelled else { return Outcome(cancelled: true) }
+            return await take(r, generation: requestGeneration) { running = nil }
         } catch let e as APIError where Self.isUnsupported(e) {
+            guard generation == requestGeneration else { return Outcome(cancelled: true) }
             unsupported = true
             return Outcome()
         } catch {
+            guard generation == requestGeneration else { return Outcome(cancelled: true) }
             return Outcome(error: error.localizedDescription)
         }
     }
@@ -482,11 +531,12 @@ extension APIClient {
     /// `done`: ends the control's busy state (`running`, `loadingMore`) just before the answer is drawn. A view drawn while
     /// it is still busy keeps its new controls disabled after the state clears (#1937); an answer with nothing in it is
     /// drawn again first, still busy, so nothing else starts meanwhile.
-    private func take(_ r: ExtensionActionResult, searched: Bool = false, done: () -> Void = {}) async -> Outcome {
+    private func take(_ r: ExtensionActionResult, searched: Bool = false, generation requestGeneration: Int? = nil, done: () -> Void = {}) async -> Outcome {
         // UI version 5: `items` replace the components with their keys, and nothing else is drawn again.
         let items = r.view == nil ? (r.items ?? []) : []
         let again = r.view == nil && items.isEmpty && r.toast == nil && r.openUrl == nil && r.push == nil && r.pop != true
             ? try? await call(nil, values: nil) : nil
+        if let requestGeneration, generation != requestGeneration || Task.isCancelled { return Outcome(cancelled: true) }
         done()
         if let v = r.view { show(v, keeping: [:], searched: searched) } else if let v = again?.view { show(v, keeping: values) }
         if !items.isEmpty { replace(items) }
@@ -507,16 +557,42 @@ extension APIClient {
         return o
     }
 
-    /// The page's tabs (UI version 4): picked at once, its action sent with `{name: value}` and the search.
-    func pickTab(_ value: String) async -> Outcome {
-        guard let t = view?.tabs, values[t.name] != value else { return Outcome() }
-        let before = values[t.name]
-        values[t.name] = value
-        var sent = [t.name: value]
+    /// Capture a tab on tap, before scheduling its task. Selection identity is separate from page request identity:
+    /// choosing B, A, then B again must not let the first B roll back or navigate for the last B.
+    func preparedTab(_ value: String, displayed: ExtensionDisplayedRevision? = nil) -> @MainActor () async -> Outcome {
+        guard let tabs = view?.tabs, (values[tabs.name] ?? tabs.value) != value else { return { Outcome() } }
+        tabSelectionGeneration += 1
+        let selection = tabSelectionGeneration
+        // Invalidate a background read immediately, including the gap between the tap and its task starting.
+        generation += 1
+        let before = values[tabs.name] ?? tabs.value
+        values[tabs.name] = value
+        var sent = [tabs.name: value]
         if view?.search != nil { sent["q"] = query }
-        let o = await perform(t.action, with: sent)
-        if o.error != nil { values[t.name] = before }
-        return o
+        let chosen = sent
+        let execute: @MainActor () async -> Outcome
+        if let displayed {
+            execute = prepared(tabs.action, with: chosen, displayed: displayed)
+        } else {
+            execute = { [weak self] in
+                guard let self else { return Outcome(cancelled: true) }
+                return await self.perform(tabs.action, with: chosen, navigation: true)
+            }
+        }
+        return { [weak self] in
+            guard let self, self.tabSelectionGeneration == selection else { return Outcome(cancelled: true) }
+            let outcome = await execute()
+            guard self.tabSelectionGeneration == selection else { return Outcome(cancelled: true) }
+            if outcome.error != nil || outcome.cancelled || self.view?.tabs?.value != value {
+                self.values[tabs.name] = self.view?.tabs?.value ?? before
+            }
+            return outcome
+        }
+    }
+
+    /// Callers without a displayed stream revision use the same captured selection and rollback rules.
+    func pickTab(_ value: String) async -> Outcome {
+        await preparedTab(value)()
     }
 
     func searched(_ query: String, outcome: Outcome) {
@@ -534,6 +610,8 @@ extension APIClient {
             return await perform(s.action, with: sent)
         }
         searches += 1
+        generation += 1
+        let requestGeneration = generation
         let mine = searches
         defer { completedOperations += 1 }
         searchedQuery = query
@@ -541,10 +619,10 @@ extension APIClient {
         if let f = view?.filter { sent[f.name] = values[f.name] ?? f.value }
         do {
             let r = try await call(s.action.id, values: sent)
-            guard mine == searches else { return Outcome() }
-            return await take(r, searched: true)
+            guard mine == searches, generation == requestGeneration else { return Outcome(cancelled: true) }
+            return await take(r, searched: true, generation: requestGeneration)
         } catch {
-            return mine == searches ? Outcome(error: error.localizedDescription) : Outcome()
+            return mine == searches && generation == requestGeneration ? Outcome(error: error.localizedDescription) : Outcome(cancelled: true)
         }
     }
 
@@ -573,6 +651,8 @@ extension APIClient {
             if let filter = view?.filter { sent[filter.name] = values[filter.name] ?? filter.value }
             return await perform(m.action, with: sent)
         }
+        generation += 1
+        let requestGeneration = generation
         loadingMore = m.action.id
         defer { loadingMore = nil; completedOperations += 1 }
         do {
@@ -580,8 +660,10 @@ extension APIClient {
             if view?.search != nil { sent["q"] = query }
             if let f = view?.filter { sent[f.name] = values[f.name] ?? f.value }
             let r = try await call(m.action.id, values: sent.isEmpty ? nil : sent)
-            return await take(r) { loadingMore = nil }
+            guard generation == requestGeneration, !Task.isCancelled else { return Outcome(cancelled: true) }
+            return await take(r, generation: requestGeneration) { loadingMore = nil }
         } catch {
+            guard generation == requestGeneration else { return Outcome(cancelled: true) }
             return Outcome(error: error.localizedDescription)
         }
     }
@@ -773,10 +855,11 @@ extension APIClient {
         if stream?.supported == true || stream?.tree != nil { stream?.refresh(); stale = false; return }
         guard !loading, running == nil, loadingMore == nil else { return }
         let version = invalidationVersion
+        let requestGeneration = generation
         loading = true
         defer { loading = false; completedOperations += 1 }
         let result = try? await call(nil, values: nil)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, generation == requestGeneration else { return }
         // Invalidation marks are handled only after the request ends, so changing the SwiftUI task key does not cancel our own network request.
         if version == invalidationVersion { stale = false }
         guard let v = result?.view else {
@@ -837,6 +920,7 @@ extension APIClient {
     /// (`InboxSourceLink`), never another item's.
     static func opens(_ url: URL, item: String?, owner: String? = nil) -> Bool {
         if url.scheme?.lowercased() == "https" { return url.host()?.isEmpty == false && url.user == nil && url.password == nil }
+        if owner == "space-conversations" && ExtensionConversationLink.session(url) != nil { return true }
         // the subscription pages' Set Up with … (#5278): their text to the assistant, never an extension's
         if SubscriptionsUI.askText(url) != nil || SubscriptionsUI.isGraph(url) { return owner == SubscriptionsUI.id }
         if let settings = ExtensionSettingsLink.extensionID(url) { return owner != nil && settings == owner }
@@ -873,7 +957,7 @@ extension APIClient {
     struct Entry: Identifiable {
         var place: ExtensionUIPlace
         var model: ExtensionViewModel
-        var id: String { place.owner + "/" + place.id }
+        var id: String { place.scopedID }
     }
 
     /// The sections to draw: a plugin that said 404 unsupported is left out.
@@ -881,5 +965,5 @@ extension APIClient {
         places.compactMap { p in models[key(p)].flatMap { $0.unsupported ? nil : Entry(place: p, model: $0) } }
     }
 
-    private func key(_ p: ExtensionUIPlace) -> String { p.owner + "/" + p.id }
+    private func key(_ p: ExtensionUIPlace) -> String { p.scopedID }
 }

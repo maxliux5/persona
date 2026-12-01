@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 @MainActor struct ChatUserNavigationTests {
     private func index(_ count: Int, history: String = "history-a") -> ChatUserInputIndex {
@@ -95,6 +96,7 @@ import Testing
         #expect(result.isValid)
         let request = try #require(hub.sent("GET", path).first)
         #expect(request.query["user_inputs"] == "1")
+        #expect(request.query["meta_only"] == "1")
         #expect(request.query["lazy_images"] == "1")
         #expect(request.query["turns"] == nil)
         #expect(hub.sent("GET", path).count == 1)

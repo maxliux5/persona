@@ -16,7 +16,7 @@ describe("service worker routes", () => {
   });
 
   it("never touches the API, the admin page or itself", () => {
-    for (const p of ["/api/v1/ws", "/api/v1/sessions", "/api/v1/files/x.png?token=x", "/api", "/admin", "/admin/assets/a-1.js", "/sw.js"]) {
+    for (const p of ["/api/v1/ws", "/api/v1/sessions", "/v1/projects", "/v1/projects/checkout/documents/refund/approved", "/api/v1/files/x.png?token=x", "/api", "/admin", "/admin/assets/a-1.js", "/sw.js"]) {
       expect(at(p)).toBe("pass");
       expect(at(p, "navigate")).toBe("pass");
     }
@@ -29,6 +29,11 @@ describe("service worker routes", () => {
       expect(at(p)).toBe("pass"); expect(at(p, "navigate")).toBe("pass");
     }
   });
+  it("passes web_shell escape-hatch navigations directly to the hub", () => {
+    expect(at("/?shell=builtin", "navigate")).toBe("pass");
+    expect(at("/settings?tab=advanced&shell=builtin", "navigate")).toBe("pass");
+  });
+
   it("keeps hashed assets and the root's icons and manifest", () => {
     expect(at("/assets/main-NaR2WL1g.js", "cors")).toBe("asset");
     expect(at("/assets/KaTeX_Main-Regular-B22Nviop.woff2", "cors")).toBe("asset");

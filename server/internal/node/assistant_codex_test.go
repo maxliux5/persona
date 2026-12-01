@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -164,19 +165,90 @@ func newFakeCodex(t *testing.T, n *Node, cwd string) (*assistantProc, *codexConn
 	return p, c, f
 }
 
+func TestCodexInterruptReportsBackgroundCleanupFailure(t *testing.T) {
+	n := assistantNode(t)
+	p, conn, server := newFakeCodex(t, n, t.TempDir())
+	conn.mu.Lock()
+	conn.threadID = "conv-1"
+	conn.mu.Unlock()
+	p.mu.Lock()
+	p.tasks, p.tasksObserved = []string{"watch a build"}, true
+	p.mu.Unlock()
+	const method = "thread/backgroundTerminals/clean"
+	server.mu.Lock()
+	server.errors = map[string]string{method: "terminal cleanup failed"}
+	server.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := conn.interrupt(ctx); err == nil || !strings.Contains(err.Error(), "terminal cleanup failed") {
+		t.Fatalf("interrupt returned %v after failed cleanup", err)
+	}
+	p.mu.Lock()
+	tasks, observed := slices.Clone(p.tasks), p.tasksObserved
+	p.mu.Unlock()
+	if !slices.Equal(tasks, []string{"watch a build"}) || observed {
+		t.Fatalf("failed cleanup changed tasks to %v (observed=%t)", tasks, observed)
+	}
+
+	server.mu.Lock()
+	delete(server.errors, method)
+	server.mu.Unlock()
+	if err := conn.interrupt(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.tasks) != 0 {
+		t.Fatalf("successful cleanup kept tasks %v", p.tasks)
+	}
+}
+
+func TestCodexTerminalCleanupSkipsCanceledRequest(t *testing.T) {
+	n := assistantNode(t)
+	_, conn, server := newFakeCodex(t, n, t.TempDir())
+	conn.mu.Lock()
+	conn.threadID = "conv-1"
+	conn.mu.Unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := conn.interrupt(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled interrupt returned %v", err)
+	}
+	if calls := server.sent("thread/backgroundTerminals/clean"); len(calls) != 0 {
+		t.Fatalf("sent %d cleanup requests after cancellation", len(calls))
+	}
+}
+
 // fakeHub answers the node's calls the way the hub would: the Feishu gate config, the snapshot, and the phone's answers.
 type fakeHub struct {
+	modeSets  []proto.ModeSetEvent
 	mu        sync.Mutex
 	asked     []proto.Interaction
 	answer    func(proto.Interaction) proto.Resolution
 	deltas    []string
 	model     map[string]any        // assistant.model's answer; nil: an older hub without it
+	state     any                   // state.load's sessions value, in the hub's persisted representation
 	queried   map[string]string     // the session id the node asked about, by method
 	context   map[string]any        // assistant.context's answer; nil: just a snapshot
 	acks      []json.RawMessage     // assistant.context calls that acked view errors
 	mcp       []map[string]any      // the mcp.tools / mcp.call params relayed ("method" says which)
 	onModel   func()                // called as assistant.model is asked, before it answers (model_restore_test.go)
 	onContext func(context.Context) // optional isolated snapshot delay (assistant_send_latency_test.go)
+	pushed    map[string][]pushRow  // each row the node pushed (sessions.changed), by session id
+}
+
+// pushRow is a row's status in one sessions.changed push, and when it came.
+type pushRow struct {
+	status string
+	at     time.Time
+}
+
+// rows are conversation id's rows in the node's pushes so far, in order.
+func (h *fakeHub) rows(id string) []pushRow {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]pushRow(nil), h.pushed[id]...)
 }
 
 func (h *fakeHub) interactions() []proto.Interaction {
@@ -200,6 +272,10 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 		switch method {
 		case "assistant.lark":
 			return proto.AssistantLark{}, nil
+		case "state.load":
+			fh.mu.Lock()
+			defer fh.mu.Unlock()
+			return map[string]any{"sessions": fh.state}, nil
 		case "assistant.context":
 			var p struct {
 				Ack json.RawMessage `json:"ack"`
@@ -267,6 +343,29 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 		return map[string]any{}, nil
 	}
 	hub.OnEvent = func(event string, params json.RawMessage) {
+		if event == proto.EventModeSet {
+			var e proto.ModeSetEvent
+			_ = json.Unmarshal(params, &e)
+			fh.mu.Lock()
+			fh.modeSets = append(fh.modeSets, e)
+			fh.mu.Unlock()
+			return
+		}
+		if event == "sessions.changed" {
+			var p struct {
+				Sessions []proto.Session `json:"sessions"`
+			}
+			_ = json.Unmarshal(params, &p)
+			fh.mu.Lock()
+			if fh.pushed == nil {
+				fh.pushed = map[string][]pushRow{}
+			}
+			for _, s := range p.Sessions {
+				fh.pushed[s.SessionID] = append(fh.pushed[s.SessionID], pushRow{s.Status, time.Now()})
+			}
+			fh.mu.Unlock()
+			return
+		}
 		if event != "session.delta" {
 			return
 		}
@@ -284,7 +383,7 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 	return fh
 }
 
-func codexTestNode(t *testing.T) *Node {
+func codexTestNode(t testing.TB) *Node {
 	n, _ := testNode(t)
 	n.akeys = map[string]*assistantProc{}
 	n.modes = map[string]sessionModes{}
@@ -461,8 +560,8 @@ func TestCodexApprovals(t *testing.T) {
 	if d := command(3, `ex POST /conversations/7123/messages {"text":"hi"}`); d != "accept" {
 		t.Fatalf("a gated write the phone allowed: %s", d)
 	}
-	if ix := fh.interactions(); len(ix) != 1 || ix[0].ToolName != "示例" || ix[0].SessionID != testThread {
-		t.Fatalf("a gated write not confirmed on the phone: %+v", ix)
+	if ix := fh.interactions(); len(ix) != 1 || ix[0].ToolName != "示例" || ix[0].SessionID != testThread || !ix[0].WriteOperation {
+		t.Fatalf("a gated write not confirmed and classified on the phone: %+v", ix)
 	}
 	// Confirmed whole (a command the gate cannot follow): "Always allow in this session" remembers nothing for it, nor does the hub.
 	if ix := fh.interactions(); len(ix[0].AlwaysKeys) != 0 {
@@ -672,6 +771,20 @@ func TestCodexSharesTheAssistantMemory(t *testing.T) {
 	}
 }
 
+// The ChatGPT apps of the machine's Codex sign-in are declared in full in every request (#10275): the assistant's
+// Codex starts without them, whichever MCP namespaces and compaction window it gets.
+func TestCodexAssistantStartsWithoutChatGPTApps(t *testing.T) {
+	for _, args := range [][]string{
+		codexArgs("/bin/personad", "k"),
+		codexArgs("/bin/personad", "k", 400000),
+		codexArgsForHome("/bin/personad", "k", "/home/me/.persona", false),
+	} {
+		if !slices.Contains(args, "features.apps=false") {
+			t.Fatalf("ChatGPT apps not turned off: %q", args)
+		}
+	}
+}
+
 func TestReadsOnlyMemory(t *testing.T) {
 	const mem = "/home/me/.claude/projects/-home-me--persona-assistant/memory"
 	const cwd = "/home/me/.persona/assistant"
@@ -820,6 +933,7 @@ func TestAssistantCodexTurnError(t *testing.T) {
 	p.id = testThread
 	c.threadID = testThread
 	n.procs[testThread] = p
+	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: cwd, OriginKnown: true})
 
 	turn := func(id string) {
 		f.push(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": testThread, "turn": map[string]any{"id": id, "status": "inProgress"}}})
@@ -853,14 +967,12 @@ func TestAssistantCodexTurnError(t *testing.T) {
 	transient := map[string]any{"message": "unexpected status 503", "codexErrorInfo": map[string]any{"httpConnectionFailed": map[string]any{"httpStatusCode": 503}}}
 	f.push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": testThread,
 		"turn": map[string]any{"id": "t1", "status": "failed", "error": transient}}})
-	waitFor(t, "the same-model Codex retry", func() bool { return len(f.sent("turn/start")) == 1 })
-	if got := f.sent("turn/start"); len(got) != 1 || !strings.Contains(string(got[0].Params), "persona-context") {
-		t.Fatalf("the retry did not resume with hidden context: %+v", got)
+	waitFor(t, "transient failure published", func() bool { return session().TurnError != "" })
+	if got := f.sent("turn/start"); len(got) != 0 {
+		t.Fatalf("node retried instead of awaiting manager: %+v", got)
 	}
-	turn("t1-retry")
-	end("t1-retry", "failed", transient) // no next model: the second failure is final
 	if s := session(); s.TurnError != "unexpected status 503" || s.TurnErrorKind != proto.TurnErrorTransient {
-		t.Fatalf("failed turn after its bounded recovery: %q, %q", s.TurnError, s.TurnErrorKind)
+		t.Fatalf("transient failure: %+v", s)
 	}
 
 	turn("t2")
@@ -889,4 +1001,48 @@ func TestAssistantCodexTurnError(t *testing.T) {
 	if s := session(); s.TurnError != "" {
 		t.Fatalf("completed turn: %q", s.TurnError)
 	}
+}
+
+func TestAssistantCodexStartRejectsInvalidConfigModel(t *testing.T) {
+	t.Run("empty model fails fast when init CodexHome config has display name", func(t *testing.T) {
+		n := codexTestNode(t)
+		cwd := t.TempDir()
+		codexHome := t.TempDir()
+		if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte("model = \"GPT-6.2 Sol\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p, c, f := newFakeCodex(t, n, cwd)
+		p.launcher = "codex"
+		f.results["initialize"] = map[string]any{"codexHome": codexHome}
+		f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}}
+
+		err := c.start(t.Context(), "", cwd, false)
+		if err == nil || refusalCode(err) != "codex_invalid_config_model" || !strings.Contains(err.Error(), "gpt-6.2-sol") {
+			t.Fatalf("got err=%v (code=%q), want codex_invalid_config_model suggesting gpt-6.2-sol", err, refusalCode(err))
+		}
+		if len(f.sent("thread/start")) != 0 || len(f.sent("thread/resume")) != 0 {
+			t.Fatalf("expected fail-fast before thread/start or thread/resume")
+		}
+	})
+
+	t.Run("explicit model bypasses invalid config.toml model", func(t *testing.T) {
+		n := codexTestNode(t)
+		cwd := t.TempDir()
+		codexHome := t.TempDir()
+		if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte("model = \"GPT-6.2 Sol\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p, c, f := newFakeCodex(t, n, cwd)
+		p.launcher = "codex"
+		p.model.Model = "gpt-6.2-sol"
+		f.results["initialize"] = map[string]any{"codexHome": codexHome}
+		f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}}
+
+		if err := c.start(t.Context(), "", cwd, false); err != nil {
+			t.Fatalf("explicit model failed: %v", err)
+		}
+		if len(f.sent("thread/start")) != 1 {
+			t.Fatalf("expected thread/start call, got %d", len(f.sent("thread/start")))
+		}
+	})
 }

@@ -8,6 +8,7 @@ import type { Compaction, Item } from "./types";
 
 export const COMPACT_FEATURE = "assistant_compact";
 export const NEW_MAIN_FEATURE = "assistant_main_new";
+export const COMPACT_REQUESTED_EVENT = "persona:compact-requested";
 
 /** POST …/compact: where it goes. */
 export function compactPath(sid: string): string {
@@ -79,6 +80,11 @@ function isNotice(it: Item, text: string): boolean {
   return it.kind === "notice" && !it.task && !it.wake && (it.text ?? "").trim() === text;
 }
 
+/** The /compact command's notice, before it is folded into a completed compaction. */
+export function isCompactionCommand(it: Item): boolean {
+  return isNotice(it, COMMAND_TEXT);
+}
+
 /** Claude Code's note after compacting ("Compacted while idle…", "Compacted. …"): joins the divider before it. */
 function isCompactedNote(it: Item): boolean {
   return it.kind === "notice" && !it.task && !it.wake && (it.text ?? "").startsWith("Compacted");
@@ -110,7 +116,7 @@ export function foldCompactions(items: Item[]): Item[] {
     command = undefined;
   };
   for (const it of items) {
-    if (isNotice(it, COMMAND_TEXT)) {
+    if (isCompactionCommand(it)) {
       // claude -p writes a /compact's command after its boundary and summary (#1865): it joins that divider.
       const d = open >= 0 ? out[open] : undefined;
       if (d?.compact) {

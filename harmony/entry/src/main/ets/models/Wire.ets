@@ -1,5 +1,8 @@
 // Decode untrusted JSON at the transport boundary. Unknown keys never become executable actions.
+import type { BranchGroupMeta } from '../core/RewindEdit';
+
 export class Wire {
+  static readonly legacyStartedBy: string = 'started_by_jarvis';
   static payload(keys: string[], values: Object[]): Record<string, Object> {
     const result: Record<string, Object> = {}; keys.forEach((key: string, index: number) => result[key] = values[index]); return result;
   }
@@ -44,6 +47,56 @@ export class Wire {
   }
 }
 
+// A per-agent entry is a complete set. Missing or malformed fields in that set use the protocol defaults.
+export class ImageLimits {
+  requestBytes: number = 32 * 1024 * 1024;
+  imageBytes: number = 3750000;
+  maxSide: number = 1600;
+  perMessage: number = 20;
+
+  private static field(values: Record<string, Object>, key: string, fallback: number): number {
+    const n = Wire.number(values, key);
+    return n >= 1 && n < 2147483647 ? Math.floor(n) : fallback;
+  }
+
+  static forAgent(published: Record<string, Object>, agent: string): ImageLimits {
+    const agents = Wire.object(published, 'agents'), name = agent || 'claude';
+    const entry = agents[name];
+    const values = Wire.has(agents, name) && entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+      ? Wire.record(entry) : published;
+    const limits = new ImageLimits();
+    limits.requestBytes = ImageLimits.field(values, 'request_bytes', limits.requestBytes);
+    limits.imageBytes = ImageLimits.field(values, 'image_bytes', limits.imageBytes);
+    limits.maxSide = ImageLimits.field(values, 'max_side', limits.maxSide);
+    limits.perMessage = ImageLimits.field(values, 'per_message', limits.perMessage);
+    return limits;
+  }
+}
+
+/** Keep the small directory fields needed by the home badge and its view out of serialized navigation rows. */
+export class SessionBadgeFields {
+  readonly snapshot: string;
+  readonly hidden: boolean;
+  readonly quietTodo: string;
+  readonly childrenWaiting: boolean;
+  readonly space: string;
+  /** The manager's five-phase view (`Session.view`), when it sent one; read through models/AgentViews. */
+  readonly view: Record<string, Object> | undefined;
+
+  constructor(snapshot: string, data: Record<string, Object>) {
+    this.snapshot = snapshot;
+    this.hidden = Wire.bool(data, 'assistant') || Wire.bool(data, 'hidden_by_directory') ||
+      Wire.bool(data, 'muted') || Wire.bool(data, 'quiet');
+    this.quietTodo = Wire.text(Wire.object(data, 'todo'), 'id');
+    this.childrenWaiting = Wire.number(Wire.object(data, 'children'), 'needs_you') > 0;
+    this.space = Wire.text(data, 'space_name');
+    const view = Wire.object(data, 'view');
+    this.view = Wire.text(view, 'phase') && typeof view['rank'] === 'number' ? view : undefined;
+  }
+}
+
+const sessionBadgeFields: WeakMap<ResourceRow, SessionBadgeFields> = new WeakMap();
+
 export class ResourceRow {
   id: string = '';
   title: string = '';
@@ -58,6 +111,13 @@ export class ResourceRow {
   raw: string = '{}';
   constructor(id: string = '', title: string = '', kind: string = '') { this.id = id; this.title = title; this.kind = kind; }
   data(): Record<string, Object> { return Wire.parse(this.raw); }
+  badgeFields(): SessionBadgeFields {
+    const known = sessionBadgeFields.get(this);
+    if (known && known.snapshot === this.raw) return known;
+    const fields = new SessionBadgeFields(this.raw, this.data());
+    sessionBadgeFields.set(this, fields);
+    return fields;
+  }
   static from(data: Record<string, Object>, kind: string): ResourceRow {
     const row = new ResourceRow(Wire.text(data, 'id', Wire.text(data, 'session_id')),
       Wire.text(data, 'title', Wire.text(data, 'name', Wire.text(data, 'subject', Wire.text(data, 'label')))), kind);
@@ -68,29 +128,71 @@ export class ResourceRow {
     row.session = Wire.text(data, 'session_id', kind === 'session' ? row.id : '');
     row.path = Wire.text(data, 'cwd', Wire.text(data, 'path'));
     row.raw = JSON.stringify(data);
+    if (kind === 'session') sessionBadgeFields.set(row, new SessionBadgeFields(row.raw, data));
     return row;
+  }
+  isInstallingManager(): boolean {
+    const data = this.data();
+    return !!Wire.text(data, 'installing') || Wire.bool(data, 'installing');
   }
   isDone(): boolean { const data = this.data(); return !!Wire.text(data, 'done_at') || Wire.bool(data, 'done'); }
   key(): string { return JSON.stringify(this.group ? [this.group, this.kind, this.manager, this.machine, this.id] : [this.kind, this.manager, this.machine, this.id]); }
 }
 
+export class HeldAgentMessage {
+  id: string = '';
+  text: string = '';
+  computer: string = '';
+  line: string = '';
+  state: string = '';
+  images: number = 0;
+  at: string = '';
+  deleteOnly: boolean = false;
+
+  static from(data: Record<string, Object>): HeldAgentMessage | undefined {
+    const id = Wire.text(data, 'id'), computer = Wire.text(data, 'computer'), state = Wire.text(data, 'state');
+    if (!id || !computer || (state !== 'waiting' && state !== 'failed')) return undefined;
+    const held = new HeldAgentMessage();
+    held.id = id; held.computer = computer; held.state = state;
+    held.text = Wire.text(data, 'text'); held.line = Wire.text(data, 'error'); held.images = Wire.number(data, 'images');
+    held.at = Wire.text(data, 'at'); held.deleteOnly = Wire.bool(data, 'delete_only');
+    return held;
+  }
+}
+
+export interface ConversationRecapItem {
+  id: string;
+  text: string;
+  at: number;
+}
+
 export class ChatMessage {
   id: string = '';
   role: string = 'assistant';
+  recaps: ConversationRecapItem[] = [];
+  terminalRecap: boolean = false;
   at: number = 0;
   text: string = '';
   work: string = '';
+  toolCount: number = 0;
+  thoughtCount: number = 0;
   imageId: string = '';
   itemId: string = '';
+  sourceFingerprint: string = '';
   ownerTarget: string = '';
   imagePaths: string[] = [];
   filePaths: string[] = [];
   running: boolean = false;
   failed: boolean = false;
   deliveryState: string = '';
+  held: HeldAgentMessage | undefined;
   localOperation: string = '';
   localImageCount: number = 0;
   source: string = '';
+  branchGroup: BranchGroupMeta | undefined = undefined;
+  beforeCompact: boolean = false;
+  retiredSegment: boolean = false;
+  historical: boolean = false;
   raw: string = '{}';
   constructor(id: string = '', role: string = 'assistant', text: string = '') { this.id = id; this.role = role; this.text = text; }
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/quota"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -44,6 +45,13 @@ func (s *downStore) Setting(ctx context.Context, key string, out any) (bool, err
 		return false, errors.New("database unavailable")
 	}
 	return s.memStore.Setting(ctx, key, out)
+}
+
+func (s *downStore) SettingsPrefix(ctx context.Context, prefix string) (map[string]json.RawMessage, error) {
+	if s.down() {
+		return nil, errors.New("database unavailable")
+	}
+	return s.memStore.SettingsPrefix(ctx, prefix)
 }
 
 func (s *downStore) PutSetting(ctx context.Context, key string, v any) error {
@@ -184,6 +192,39 @@ func TestModelConfigurationPatchIsSparseAndVersioned(t *testing.T) {
 	}
 }
 
+func TestModelConfigurationKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
+	const purpose = "agent.new"
+	const original = "gpt-6.2-sol"
+	const next = "gpt-6.2-astra"
+	for _, tc := range []struct {
+		name, modelJSON, override, after string
+	}{
+		{"pinned", `"gpt-6.2-sol"`, original, original},
+		{"following", "null", "", next},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := modelService(t)
+			launcher := storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cx", Agent: "codex", Model: original}}
+			putLaunchers(t, s, launcher)
+			body := fmt.Sprintf(`{"revision":0,"provider":"launcher.cx","model":%s}`, tc.modelJSON)
+			if r := modelRequest(s, "PATCH", purpose, body); r.Code != http.StatusOK {
+				t.Fatalf("save model: %d %s", r.Code, r.Body.String())
+			}
+			check := func(want string) {
+				t.Helper()
+				p := purposeOf(t, s, purpose)
+				if p.Override != (ModelBinding{Provider: "launcher.cx", Model: tc.override}) || p.Effective.Model != want {
+					t.Fatalf("override = %+v, effective model = %q, want override %q and effective model %q", p.Override, p.Effective.Model, tc.override, want)
+				}
+			}
+			check(original)
+			launcher.Model = next
+			putLaunchers(t, s, launcher)
+			check(tc.after)
+		})
+	}
+}
+
 func TestModelConfigurationPreservesLegacyBaselines(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.ownModels = true
@@ -192,7 +233,7 @@ func TestModelConfigurationPreservesLegacyBaselines(t *testing.T) {
 	f.hello.Assistant.Launcher = "conversation"
 	s := newTestService(t, f)
 	ctx := context.Background()
-	for id, want := range map[string]string{"inbox.triage": "triage", "inbox.judge": "triage", "translate": "knowledge", "kb.compress": "knowledge", "assistant.title": "knowledge"} {
+	for id, want := range map[string]string{"inbox.triage": "triage", "inbox.judge": "triage", "translate": "triage", "kb.compress": "knowledge", "assistant.title": "knowledge"} {
 		b, err := s.resolveModel(ctx, id)
 		if err != nil || b.Model != want {
 			t.Errorf("%s: %+v %v", id, b, err)
@@ -435,8 +476,8 @@ func TestAPIModelPurposesFallBackToAKeyedConnection(t *testing.T) {
 	if p := purposeOf(t, s, "kb"); p.InheritedFrom != "自动选择：claude-gw（hub 上能直接调用的接入）" {
 		t.Fatalf("fallback not labelled: %+v", p)
 	}
-	if p := purposeOf(t, s, "translate"); p.InheritedFrom != "信息处理" {
-		t.Fatalf("child no longer inherits its parent: %+v", p)
+	if p := purposeOf(t, s, "translate"); p.CategoryID != "translate" || p.Parent != "" {
+		t.Fatalf("translation is not an independent category: %+v", p)
 	}
 
 	// A direct API provider comes before a launcher; nothing is written as an override.
@@ -478,7 +519,7 @@ func TestTriageModelInUseByPlugins(t *testing.T) {
 	}
 }
 
-func TestFourModelCategoriesCatalog(t *testing.T) {
+func TestSixModelCategoriesCatalog(t *testing.T) {
 	s, _, _ := modelService(t)
 	setTasks(s, Task{ID: "one", Title: "不应出现在模型配置里的任务", Enabled: true})
 	r := modelRequest(s, "GET", "", "")
@@ -498,17 +539,21 @@ func TestFourModelCategoriesCatalog(t *testing.T) {
 			if p.CategoryID != "agent.new" || p.Parent != "agent.new" || len(p.Fields) == 0 {
 				t.Fatalf("%s missing independent editor: %+v", p.ID, p)
 			}
-		} else if p.ID == purposeSupervise {
+		} else if p.ID == purposeMain || p.ID == purposeSupervise || p.ID == purposeMeetingRoom {
 			if p.CategoryID != "assistant" || p.Parent != "assistant" || p.Launch != "headless" || len(p.Uses) != 0 || len(p.Fields) == 0 {
+				t.Fatalf("%s missing independent editor: %+v", p.ID, p)
+			}
+		} else if p.ID == purposeMeetingMinutes {
+			if p.CategoryID != "kb" || p.Parent != "kb" || p.Launch != "" || len(p.Uses) != 0 || len(p.Fields) == 0 {
 				t.Fatalf("%s missing independent editor: %+v", p.ID, p)
 			}
 		} else if p.CategoryID != p.ID || len(p.Uses) == 0 || len(p.Fields) == 0 {
 			t.Fatalf("category missing scope or editor: %+v", p)
 		}
 	}
-	want := []string{"assistant", "agent.new", "kb", "inbox.triage", "agent.delegate", purposeAgent, purposeLarkAgent, purposeSupervise}
+	want := []string{"assistant", "agent.new", "kb", "inbox.triage", "agent.delegate", "translate", purposeAgent, purposeLarkAgent, purposeSupervise, purposeMeetingRoom, purposeMeetingMinutes, purposeMain}
 	if !reflect.DeepEqual(ids, want) || !reflect.DeepEqual(ids, modelConfigIDs) {
-		t.Fatalf("catalog is not the ordered categories, the AI twin, Lark /agent and the background supervisor: %v", ids)
+		t.Fatalf("catalog is not the ordered categories, the AI twin, Lark /agent, the background supervisor and the two meeting purposes: %v", ids)
 	}
 }
 
@@ -572,7 +617,7 @@ func TestATaskCanOverrideMainChatAndOtherTasksFollowIt(t *testing.T) {
 	}
 	p := purposeOf(t, s, "task.job")
 	if p.CategoryID != "assistant" || p.Parent != "assistant" || p.Revision != 0 || p.Override != (ModelBinding{}) ||
-		p.InheritedFrom != "主对话" || len(p.Fields) == 0 || !slices.Contains(p.ProviderIDs, "launcher.cheap") ||
+		p.InheritedFrom != purposeName(i18n.ZhHans, "assistant") || len(p.Fields) == 0 || !slices.Contains(p.ProviderIDs, "launcher.cheap") ||
 		p.Effective != main || p.MachineID != "server" {
 		t.Fatalf("task purpose: %+v", p)
 	}
@@ -799,7 +844,7 @@ func TestLaunchersListHideRestoreDelete(t *testing.T) {
 	}
 	picker, _ := s.machineLaunchers(ctx, "laptop")
 	if fmt.Sprint(picker) != fmt.Sprint([]proto.Launcher{{Name: "work", Source: "zshrc"}, {Name: "claude-demo", BaseURL: "https://gw2.example.com", Source: "path"},
-		{Name: "mine", BaseURL: "https://gw.example.com", Model: "m", Source: "persona"}}) {
+		{Name: "mine", BaseURL: "https://gw.example.com", Model: "m", Source: "persona", Pi: true}}) {
 		t.Fatalf("picker: %+v", picker)
 	}
 	if rec := request(s, "POST", "/api/v1/launchers/alpha/restore", ""); rec.Code != 200 || slicesContain(s.hiddenLaunchers(ctx), "alpha") {
@@ -901,7 +946,9 @@ func TestANodeThatReconnectsGetsTheManagedLaunchers(t *testing.T) {
 func TestLauncherHTTPSendsWithTheKey(t *testing.T) {
 	s, _, _ := modelService(t)
 	ctx := context.Background()
+	var gotAgent, gotProviderHeader string
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAgent, gotProviderHeader = r.UserAgent(), r.Header.Get("X-Provider")
 		if r.Header.Get("Authorization") != "Bearer sk-gw" {
 			http.Error(w, "bad key", http.StatusUnauthorized)
 			return
@@ -910,7 +957,8 @@ func TestLauncherHTTPSendsWithTheKey(t *testing.T) {
 	}))
 	defer gw.Close()
 	key, _ := s.sealKey("sk-gw")
-	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: gw.URL, Model: "m"}, KeySealed: key})
+	headers, _ := s.sealKey("User-Agent: provider/1\nX-Provider: private")
+	putLaunchers(t, s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: gw.URL, Model: "m"}, KeySealed: key, HeadersSealed: headers})
 	out, err := s.launcherHTTP(ctx, "gw", "", nil)
 	if err != nil || fmt.Sprint(out) != "map[base_url:"+gw.URL+" machine:]" {
 		t.Fatalf("%v %v", out, err)
@@ -919,6 +967,13 @@ func TestLauncherHTTPSendsWithTheKey(t *testing.T) {
 	resp, _ := out.(quota.Response)
 	if err != nil || resp.Status != 200 || strings.Contains(resp.Body, "sk-gw") || !strings.Contains(resp.Body, quota.KeyPlaceholder) {
 		t.Fatalf("%+v %v", out, err)
+	}
+	if gotAgent != modelhttp.UserAgent() || gotProviderHeader != "" {
+		t.Fatalf("quota inherited provider headers: User-Agent %q, X-Provider %q", gotAgent, gotProviderHeader)
+	}
+	_, err = s.launcherHTTP(ctx, "gw", "", &quota.Request{URL: "/me", Headers: map[string]string{"Authorization": "Bearer " + quota.KeyPlaceholder, "User-Agent": "plugin/1"}})
+	if err != nil || gotAgent != "plugin/1" || gotProviderHeader != "" {
+		t.Fatalf("quota plugin headers: User-Agent %q, X-Provider %q, error %v", gotAgent, gotProviderHeader, err)
 	}
 	var re *rpc.Error
 	if _, err := s.launcherHTTP(ctx, "zshrc-one", "", nil); !errors.As(err, &re) || re.Code != assistantwire.CodeNoLauncher {
@@ -1076,7 +1131,7 @@ func triageUsableOf(t *testing.T, s *Service) bool {
 	if !ok || err != nil {
 		t.Fatalf("models.usable: %v %v", ok, err)
 	}
-	return out.(map[string]any)["usable"].(bool)
+	return out.(assistantwire.ModelsUsableResult).Usable
 }
 
 func TestSessionLauncherTypes(t *testing.T) {
@@ -1129,7 +1184,8 @@ func TestAskLauncherModelsAddsOnlyExactCatalogPrices(t *testing.T) {
 	own := &proto.ModelPrice{Input: 9, Output: 99}
 	f.agentModels = map[string][]proto.AgentModel{"relay": {
 		{ID: "opus", Resolved: "claude-opus-5-5"},
-		{ID: "other-alias", Resolved: "claude-opus-5-5", Price: own},
+		// its 1M window keeps it a row of its own (two aliases of one model and window are one row, foldModels)
+		{ID: "other-alias", Resolved: "claude-opus-5-5[1m]", Price: own},
 		{ID: "claude-opus-5-6", Price: own},
 		{ID: "private-model", Price: &proto.ModelPrice{Input: 4}},
 	}}
@@ -1232,5 +1288,27 @@ func TestTriageDefaultEffortIsOffAndHonoursMessagesAPI(t *testing.T) {
 	b, err = s.resolveModel(ctx, "inbox.triage")
 	if err != nil || b.Effort != "low" {
 		t.Fatalf("explicit Messages effort was not preserved: %+v, %v", b, err)
+	}
+}
+
+// The model agent.new resolves to is explicit for the start: a managed gateway node keeps that Claude ID instead of
+// dropping it as a mere default (node launcher_settings.go). A caller's own explicit_model stays.
+func TestAgentNewModelIsExplicit(t *testing.T) {
+	s, _, _ := modelService(t)
+	ctx := context.Background()
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.ag", Model: "claude-opus-5-5"})
+	params := map[string]any{}
+	if err := s.applyModel(ctx, "agent.new", params); err != nil {
+		t.Fatal(err)
+	}
+	if params["model"] != "claude-opus-5-5" || params["explicit_model"] != "claude-opus-5-5" {
+		t.Fatalf("model %v, explicit_model %v, want claude-opus-5-5", params["model"], params["explicit_model"])
+	}
+	params = map[string]any{"model": "claude-sonnet-5-5", "explicit_model": "claude-sonnet-5-5"}
+	if err := s.applyModel(ctx, "agent.new", params); err != nil {
+		t.Fatal(err)
+	}
+	if params["explicit_model"] != "claude-sonnet-5-5" {
+		t.Fatalf("caller's explicit_model replaced: %v", params["explicit_model"])
 	}
 }

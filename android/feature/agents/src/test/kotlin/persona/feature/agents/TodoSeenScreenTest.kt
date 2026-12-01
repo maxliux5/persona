@@ -4,18 +4,24 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -37,19 +43,30 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import persona.core.contracts.Direction
+import persona.core.contracts.DirectionTask
+import persona.core.contracts.DirectionTaskState
+import persona.core.contracts.DirectionTree
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.ServerEvent
+import persona.core.contracts.Session
+import persona.core.contracts.Supervision
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.TodoAgent
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.TasksApi
 import persona.core.designsystem.AppFeedback
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.FeedbackAction
+import persona.core.designsystem.FeedbackNotice
+import persona.core.designsystem.JToastHost
+import persona.core.designsystem.JToastState
 import persona.core.designsystem.LocalAppFeedback
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.ToastTopBarClearance
 import persona.core.domain.tasks.TasksStore
 
 /** Android's #5707 controls: synthetic to-dos only; every style, light/dark, and 200% text. */
@@ -62,15 +79,32 @@ class TodoSeenScreenTest {
     private val now = Instant.parse("2026-11-05T09:30:00Z")
     private val notes = Todo("notes", title = "Write the release notes", notes = "Synthetic release summary",
         origin = "conv", createdAt = "2026-11-05T07:30:00Z", updatedAt = "2026-11-05T09:00:00Z",
-        doneAt = "2026-11-05T09:00:00Z")
+        agents = listOf(TodoAgent(machineId = "m", sessionId = "notes")))
+    private val noteSession = Session(machineId = "m", sessionId = "notes", state = "unread", status = "idle",
+        updatedAt = "2026-11-05T09:00:00Z")
     private val open = Todo("open", title = "Back up the NAS", createdAt = "2026-11-05T08:00:00Z")
 
     private class Api(var rows: List<Todo>, supported: Boolean = true) : TasksApi {
         override val features = MutableStateFlow(if (supported) setOf("todo_seen") else emptySet())
         val sent = mutableListOf<Pair<String, Boolean>>()
+        val doneWrites = mutableListOf<Pair<String, Boolean>>()
+        val deleted = mutableListOf<String>()
         var gate: CompletableDeferred<Unit>? = null
+        var doneGate: CompletableDeferred<Unit>? = null
         var failure: Throwable? = null
         override suspend fun todos(): List<Todo> = rows
+        override suspend fun patchTodo(id: String, title: String?, notes: String?, done: Boolean?): Todo {
+            checkNotNull(done)
+            doneWrites += id to done
+            doneGate?.await()
+            val updated = rows.first { it.id == id }.copy(doneAt = if (done) "2026-11-05T09:31:00Z" else null)
+            rows = rows.map { if (it.id == id) updated else it }
+            return updated
+        }
+        override suspend fun deleteTodo(id: String) {
+            deleted += id
+            rows = rows.filterNot { it.id == id }
+        }
         override suspend fun setTodoSeen(id: String, seen: Boolean): Todo {
             sent += id to seen
             gate?.await()
@@ -100,9 +134,13 @@ class TodoSeenScreenTest {
     private class Notes : AppFeedback {
         val failures = mutableListOf<Throwable>()
         val notices = mutableListOf<Pair<String, FeedbackAction?>>()
+        val toast = JToastState()
         override fun failure(error: Throwable, operation: Boolean) = true.also { failures += error }
         override fun notice(message: String) = true.also { notices += message to null }
-        override fun notice(message: String, action: FeedbackAction) = true.also { notices += message to action }
+        override fun notice(message: String, action: FeedbackAction) = true.also {
+            notices += message to action
+            toast.show(FeedbackNotice(message, action))
+        }
     }
 
     private val feedback = Notes()
@@ -112,7 +150,8 @@ class TodoSeenScreenTest {
     private var shotHeight by mutableStateOf(900)
     private var detailId by mutableStateOf<String?>(null)
 
-    private fun openList(api: Api, style: AppStyle = AppStyle.Glass, dark: Boolean = false, height: Int = 900) {
+    private fun openList(api: Api, style: AppStyle = AppStyle.Glass, dark: Boolean = false, height: Int = 900,
+                         directions: DirectionTree? = null, showToast: Boolean = false) {
         store = TasksStore(api, Connection(), CoroutineScope(Dispatchers.Unconfined))
         store.reloadTodos()
         shotStyle = style
@@ -125,9 +164,11 @@ class TodoSeenScreenTest {
                     val todos by store.todos.collectAsState()
                     Box(Modifier.testTag("shot").width(400.dp).height(shotHeight.dp).background(PersonaTheme.palette.background)) {
                         detailId?.let { id ->
-                            TodoDetailScreen(id, todos, emptyList(), emptyList(), store, onBack = {}, onOpenSession = {},
+                            TodoDetailScreen(id, todos, emptyList(), listOf(noteSession), store, onBack = {}, onOpenSession = {},
                                 onHandOff = {}, now = now)
-                        } ?: TodosScreen(todos, emptyList(), store, onBack = {}, onOpenTodo = {}, now = now)
+                        } ?: TodosScreen(todos, listOf(noteSession), store, onBack = {}, onOpenTodo = {}, now = now,
+                            directions = directions)
+                        if (showToast) JToastHost(feedback.toast, Modifier.align(Alignment.TopCenter).padding(top = ToastTopBarClearance))
                     }
                 }
             }
@@ -144,12 +185,69 @@ class TodoSeenScreenTest {
     private fun sectionAbsent(name: String) =
         rule.onAllNodesWithText(name, substring = true).fetchSemanticsNodes().isEmpty()
 
+    @Test fun doneSwipeUndoWaitsForTheFirstWriteAndCannotDelete() {
+        val api = Api(listOf(open)).apply { doneGate = CompletableDeferred() }
+        openList(api, showToast = true)
+        swipeDone()
+        assertTrue(store.todos.value.single().doneAt != null)
+        assertEquals(listOf("open" to true), api.doneWrites)
+        rule.runOnIdle { detailId = open.id }
+        rule.waitForIdle()
+        assertEquals(listOf("open" to true), api.sent)
+        assertNotNull(store.todos.value.single().doneAt)
+        rule.onNodeWithText("Undo").performClick()
+        assertEquals(listOf("open" to true), api.doneWrites)
+        api.doneGate!!.complete(Unit)
+        rule.waitForIdle()
+        assertEquals(listOf("open" to true, "open" to false), api.doneWrites)
+        assertEquals(null, store.todos.value.single().doneAt)
+        assertTrue(api.deleted.isEmpty())
+    }
+
+    @Test fun permanentDeletionAsksFirstAndCancelKeepsTheTodo() {
+        val api = Api(listOf(open))
+        openDetail(api, open.id)
+        fun ask() {
+            rule.onNodeWithContentDescription("More").performClick()
+            rule.onNodeWithText("Delete to-do").performClick()
+            rule.onNodeWithText("Delete").assertExists()
+        }
+        ask()
+        assertTrue(api.deleted.isEmpty())
+        rule.onNodeWithText("Cancel").performClick()
+        assertTrue(api.deleted.isEmpty())
+        ask()
+        rule.onNodeWithText("Delete").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf("open"), api.deleted)
+    }
+
+    @Test fun undoToastShotsInEveryStyleAndTheme() {
+        val api = Api(listOf(open))
+        openList(api, showToast = true)
+        for (style in AppStyle.entries) for (dark in listOf(false, true)) {
+            rule.runOnIdle { shotStyle = style; shotDark = dark }
+            swipeDone()
+            rule.onNodeWithText("Undo").assertExists()
+            saveShot("todos-undo-${style.name.lowercase()}-${if (dark) "dark" else "light"}.png")
+            rule.onNodeWithText("Undo").performClick()
+            rule.waitForIdle()
+        }
+    }
+
+    private fun swipeDone() {
+        val actions = rule.onNodeWithText(open.title).fetchSemanticsNode().config.getOrNull(SemanticsActions.CustomActions).orEmpty()
+        assertEquals(listOf("Done"), actions.map { it.label })
+        rule.runOnIdle { actions.single().action() }
+        rule.waitForIdle()
+    }
+
     @Test fun gotItMovesAtOnceAndUndoRestoresJustFinished() {
         val api = Api(listOf(notes, open)).apply { gate = CompletableDeferred() }
         openList(api)
         rule.onNodeWithText("Got it").performClick()
         rule.waitForIdle()
-        assertTrue("row left Just finished before the hub answered", sectionAbsent("Just finished"))
+        assertTrue("row left Just finished before the hub answered", sectionAbsent("Delivered · awaiting review"))
         assertEquals(listOf("notes" to true), api.sent)
         val (message, undo) = feedback.notices.single()
         assertEquals("Moved to Done", message)
@@ -159,8 +257,19 @@ class TodoSeenScreenTest {
         undo!!.run()
         rule.waitForIdle()
         assertEquals(listOf("notes" to true, "notes" to false), api.sent)
-        assertTrue("Undo restored Just finished", !sectionAbsent("Just finished"))
+        assertTrue("Undo restored Just finished", !sectionAbsent("Delivered · awaiting review"))
         assertTrue(feedback.failures.isEmpty())
+    }
+
+    @Test fun openConcernGotItMovesToOtherOpenWithMatchingFeedback() {
+        val api = Api(listOf(notes.copy(kind = "concern")))
+        openList(api)
+        rule.onNodeWithText("Got it").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf("notes" to true), api.sent)
+        assertEquals("Moved to Other open", feedback.notices.single().first)
+        assertTrue("the open concern left Just finished", sectionAbsent("Delivered · awaiting review"))
+        assertTrue("and joined Other open", !sectionAbsent("Other open"))
     }
 
     @Test fun aRefusedWritePutsTheRowBackAndSaysWhy() {
@@ -168,7 +277,7 @@ class TodoSeenScreenTest {
         openList(api)
         rule.onNodeWithText("Got it").performClick()
         rule.waitForIdle()
-        assertTrue("the refused row is back", !sectionAbsent("Just finished"))
+        assertTrue("the refused row is back", !sectionAbsent("Delivered · awaiting review"))
         assertEquals("hub unavailable", feedback.failures.single().message)
     }
 
@@ -194,6 +303,29 @@ class TodoSeenScreenTest {
         val api = Api(listOf(open))
         openDetail(api, open.id)
         assertTrue(api.sent.isEmpty())
+    }
+
+    @Test fun supervisedDeliveryOffersNoFalseDoneAction() {
+        val supervised = notes.copy(supervision = Supervision(supervisor = "main", state = "pending_review"))
+        val api = Api(listOf(supervised))
+        openDetail(api, notes.id)
+        assertTrue("Seen is not acceptance", sectionAbsent("Got it"))
+        assertEquals(listOf("notes" to true), api.sent)
+        assertTrue("still awaiting review", !sectionAbsent("Delivered · awaiting review"))
+    }
+
+    @Test fun directionGroupingOffersSeenOnlyForAnOrdinaryDelivery() {
+        val supervised = notes.copy(id = "supervised", title = "Supervised delivery",
+            supervision = Supervision(supervisor = "main", state = "pending_review"))
+        val tree = DirectionTree(listOf(Direction("main", secretary = true, tasks = listOf(
+            DirectionTask(notes.id, state = DirectionTaskState.Review),
+            DirectionTask(supervised.id, state = DirectionTaskState.Review),
+        ))))
+        openList(Api(listOf(notes, supervised)), directions = tree)
+        rule.onNodeWithTag("todos-filter").performClick()
+        rule.onNodeWithText("Pinned").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithText("Got it").assertCountEquals(1)
     }
 
     @Test fun englishCopy() {
@@ -232,9 +364,13 @@ class TodoSeenScreenTest {
 
     private fun shot(style: AppStyle, dark: Boolean, large: Boolean) {
         rule.onNodeWithText("Got it").assertExists()
+        val name = "todos-seen-${style.name.lowercase()}-${if (dark) "dark" else "light"}${if (large) "-large" else ""}.png"
+        saveShot(name)
+    }
+
+    private fun saveShot(name: String) {
         val bitmap = rule.onNodeWithTag("shot").captureToImage().asAndroidBitmap()
         val out = File(System.getProperty("persona.shots") ?: "build/todo-seen-shots").also { it.mkdirs() }
-        val name = "todos-seen-${style.name.lowercase()}-${if (dark) "dark" else "light"}${if (large) "-large" else ""}.png"
         File(out, name).outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 }

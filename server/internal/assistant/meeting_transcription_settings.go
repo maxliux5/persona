@@ -164,20 +164,20 @@ func (s *Service) transcriptionChoice(v Settings) string {
 // transcriptionReadinessChanged: the extensions' registry changed: the answer is probed again (and stands meanwhile),
 // and a live job of an extension no longer installed as the owner named it is ended.
 func (s *Service) transcriptionReadinessChanged() {
+	s.dictationReadinessChanged()
 	c := &s.transcriptionReady
 	c.mu.Lock()
 	c.stale = true
 	c.wakeLocked()
 	c.mu.Unlock()
-	s.hubTr.wg.Add(1)
-	go func() { // never under the registry's callback
-		defer s.hubTr.wg.Done()
-		s.transcriptionJobsCheck(s.runCtx())
-	}()
+	if s.rec != nil {
+		s.rec.TranscriptionChanged() // never under the registry's callback
+	}
 }
 
 // transcriptionReadinessReset: the transcribers changed (SetExtensions): no answer stands until one is probed.
 func (s *Service) transcriptionReadinessReset() {
+	s.dictationReadinessChanged()
 	c := &s.transcriptionReady
 	c.mu.Lock()
 	c.resetLocked(c.choice)
@@ -197,7 +197,9 @@ func (s *Service) transcriptionSettingsChanged(ctx context.Context) {
 		c.resetLocked(choice)
 	}
 	c.mu.Unlock()
-	s.transcriptionJobsCheck(ctx)
+	if s.rec != nil {
+		s.rec.TranscriptionJobsCheck(ctx)
+	}
 }
 
 // resetLocked drops the answer: none stands for choice until a probe publishes one (an older probe never does).
@@ -308,6 +310,7 @@ func (s *Service) transcriptionReadyLoop(ctx context.Context) {
 	ticker := time.NewTicker(transcriptionReadyInterval)
 	defer ticker.Stop()
 	s.refreshTranscriptionReady(ctx)
+	s.dictationReadyNow(s.settings(ctx))
 	for {
 		select {
 		case <-ctx.Done():
@@ -320,6 +323,7 @@ func (s *Service) transcriptionReadyLoop(ctx context.Context) {
 		case <-wake:
 		}
 		s.refreshTranscriptionReady(ctx)
+		s.dictationReadyNow(s.settings(ctx))
 	}
 }
 

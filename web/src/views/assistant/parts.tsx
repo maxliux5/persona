@@ -23,14 +23,24 @@ export function Switch({ checked, onChange, label, disabled }: { checked: boolea
 export function Segmented<T extends string>({ value, options, onChange, label, compact, wrap }: { value: T; options: { v: T; label: string; dot?: boolean }[]; onChange: (v: T) => void; label: string; compact?: boolean; wrap?: boolean }) {
   return (
     <SegmentedTrack role="radiogroup" label={label} className={cx("flex gap-0.5 rounded-control p-0.5", wrap && "flex-wrap")} thumbClassName="rounded-[7px]">
-      {options.map((o) => (
+      {options.map((o, i) => (
         <button
           key={o.v}
           type="button"
           role="radio"
+          tabIndex={value === o.v ? 0 : -1}
           aria-checked={value === o.v}
           data-selected={value === o.v}
           onClick={() => onChange(o.v)}
+          onKeyDown={(e) => {
+            const n = options.length;
+            const k = e.key;
+            const next = k === "ArrowRight" || k === "ArrowDown" ? (i + 1) % n : k === "ArrowLeft" || k === "ArrowUp" ? (i - 1 + n) % n : k === "Home" ? 0 : k === "End" ? n - 1 : -1;
+            if (next < 0) return;
+            e.preventDefault();
+            onChange(options[next].v);
+            e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[next]?.focus();
+          }}
           className={cx(
             "relative z-[1] h-7 flex-1 whitespace-nowrap rounded-[7px] text-[12.5px] transition-colors duration-150",
             compact ? "px-2.5" : "px-3",
@@ -57,9 +67,11 @@ export function Field({ label, note, children, error }: { label: React.ReactNode
 }
 
 /** A section heading inside a dialog or a page column. */
-export function SectionTitle({ children, right }: { children: React.ReactNode; right?: React.ReactNode }) {
+/** `center`: the right side is a control (a small button), centred on the title's line rather than sitting on its
+ *  baseline like a count. */
+export function SectionTitle({ children, right, center }: { children: React.ReactNode; right?: React.ReactNode; center?: boolean }) {
   return (
-    <div className="mb-1.5 flex items-end gap-2 px-1">
+    <div className={`mb-1.5 flex ${center ? "items-center" : "items-end"} gap-2 px-1`}>
       <h2 className="flex-1 text-[12px] font-medium text-ink-3">{children}</h2>
       {right}
     </div>
@@ -97,9 +109,10 @@ export function Empty({ icon, title, children, action }: { icon: IconName; title
 }
 
 /** A tag in one of the tones (a memory's kind). */
-export function Tag({ children, tone = "neutral" }: { children: React.ReactNode; tone?: "accent" | "orange" | "green" | "red" | "neutral" }) {
+export function Tag({ children, tone = "neutral" }: { children: React.ReactNode; tone?: "accent" | "attention" | "orange" | "green" | "red" | "neutral" }) {
   const tones = {
     accent: "bg-accent-tint text-accent-ink",
+    attention: "bg-field text-attention",
     orange: "bg-orange-tint text-orange",
     green: "bg-green-tint text-green",
     red: "bg-red-tint text-red",

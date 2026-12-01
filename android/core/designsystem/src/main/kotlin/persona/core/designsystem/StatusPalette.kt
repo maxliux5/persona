@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 
 /** One status, three uses: the dot or holder, text in that colour, and a soft tint behind it. */
 @Immutable
@@ -51,6 +52,15 @@ data class PersonaPalette(
     val scrim: Color,
     val dark: Boolean,
     val ai: Color = accent,
+    /**
+     * An added / removed line's tint behind its code, and the words that changed in it, deeper still (iOS `Theme.Diff.addFill` /
+     * `addEmphasis`, `delFill` / `delEmphasis`: `Tokens.Common.<Light|Dark>.Diff`). Glass takes the tokens' own colours; Brief and
+     * Board keep their own diff hue at the tokens' strength ([DiffTintAlpha]).
+     */
+    val diffAddFill: Color = diffAdd.copy(alpha = DiffTintAlpha.addFill),
+    val diffDelFill: Color = diffDel.copy(alpha = DiffTintAlpha.delFill),
+    val diffAddEmphasis: Color = diffAdd.copy(alpha = DiffTintAlpha.addEmphasis),
+    val diffDelEmphasis: Color = diffDel.copy(alpha = DiffTintAlpha.delEmphasis),
     val positiveRole: StatusColors? = null,
     val cautionRole: StatusColors? = null,
     val customRoles: Boolean = false,
@@ -75,6 +85,9 @@ data class PersonaPalette(
     /** Words on the accent are white, as on iOS (Glass); otherwise whichever of black and white reads better. */
     val whiteOnAccent: Boolean = false,
 ) {
+    /** The reply's inline code ink, at the same step toward secondary text as on the web. */
+    val replyCodeInk: Color get() = lerp(ink, ink2, 0.45f)
+
     /** Strings in a Lark code block (#934): the style's added-line green, so it follows light / dark and the style. */
     val codeString: Color get() = codeStringOverride ?: diffAdd
     /** Numbers in a Lark code block (#934): the style's caution text, so it follows light / dark, the style and theme packages. */
@@ -108,6 +121,8 @@ data class PersonaPalette(
     fun source(kind: SourceKind): StatusColors = when (kind) {
         SourceKind.Feishu -> sourceFeishu
         SourceKind.Terminal -> sourceTerminal
+        // an app's own chat (an Orca chat, #17054): the neutral idle tint, the colour of a quiet row's marks
+        SourceKind.Desktop -> idle
     }
 
     fun status(status: Status): StatusColors = when (status) {
@@ -116,6 +131,8 @@ data class PersonaPalette(
         Status.Unread -> done
         Status.Idle -> idle
         Status.Offline -> offline
+        // Error, the fifth phase (docs/protocol/agent-states.md "Five phases"): the danger colours, as the web's red
+        Status.Error -> danger
         Status.Unknown, Status.Muted -> idle
         Status.Waiting -> working.copy(dot = working.dot.copy(alpha = 0.55f))
     }
@@ -161,6 +178,8 @@ internal object Palettes {
         danger = StatusColors(Tokens.Common.Dark.danger, Tokens.Common.Dark.danger, Tokens.Common.Dark.danger.copy(alpha = 0.12f), Color.Black),
         positive = Tokens.Common.Dark.positive, caution = Tokens.Common.Dark.caution, cautionText = Tokens.Common.Dark.cautionText,
         diffAdd = Tokens.Common.Dark.Diff.add, diffDel = Tokens.Common.Dark.Diff.del,
+        diffAddFill = Tokens.Common.Dark.Diff.addFill, diffDelFill = Tokens.Common.Dark.Diff.delFill,
+        diffAddEmphasis = Tokens.Common.Dark.Diff.addEmphasis, diffDelEmphasis = Tokens.Common.Dark.Diff.delEmphasis,
         terminalBackground = Tokens.Common.Dark.terminalBackground, terminalText = Tokens.Common.Dark.terminalText,
         scrim = Color.Black.copy(alpha = 0.45f), dark = true, ai = Tokens.Common.Dark.ai,
         positiveRole = StatusColors(Tokens.Common.Dark.positive, Tokens.Common.Dark.positive, Tokens.Common.Dark.positive.copy(alpha = 0.12f), Color.Black),
@@ -187,6 +206,8 @@ internal object Palettes {
         danger = StatusColors(Tokens.Common.Light.danger, Tokens.Common.Light.danger, Tokens.Common.Light.danger.copy(alpha = 0.12f)),
         positive = Tokens.Common.Light.positive, caution = Tokens.Common.Light.caution, cautionText = Tokens.Common.Light.cautionText,
         diffAdd = Tokens.Common.Light.Diff.add, diffDel = Tokens.Common.Light.Diff.del,
+        diffAddFill = Tokens.Common.Light.Diff.addFill, diffDelFill = Tokens.Common.Light.Diff.delFill,
+        diffAddEmphasis = Tokens.Common.Light.Diff.addEmphasis, diffDelEmphasis = Tokens.Common.Light.Diff.delEmphasis,
         terminalBackground = Tokens.Common.Light.terminalBackground, terminalText = Tokens.Common.Light.terminalText,
         scrim = Color.Black.copy(alpha = 0.2f), dark = false, ai = Tokens.Common.Light.ai,
         positiveRole = StatusColors(Tokens.Common.Light.positive, Tokens.Common.Light.positive, Tokens.Common.Light.positive.copy(alpha = 0.12f)),
@@ -309,7 +330,7 @@ internal fun PersonaPalette.legacy() = PersonaColors(
 enum class Tone { Neutral, Positive, Caution, Danger }
 
 /** Where an agent was opened, each on its own tint ([PersonaPalette.source]): a Feishu group's topic or a terminal pane. */
-enum class SourceKind { Feishu, Terminal }
+enum class SourceKind { Feishu, Terminal, Desktop }
 
 /** [tone]'s colours: positive is the done green, caution the needs-you amber, danger red, neutral the idle grey. */
 fun PersonaPalette.tone(tone: Tone): StatusColors = when (tone) {
@@ -321,7 +342,7 @@ fun PersonaPalette.tone(tone: Tone): StatusColors = when (tone) {
 
 /** An agent's state (docs/protocol/agent-states.md). Pages show [localizedLabel] (or [labelRes] outside composition). */
 enum class Status {
-    NeedsYou, Working, Unread, Idle, Offline, Unknown, Waiting, Muted;
+    NeedsYou, Working, Unread, Idle, Offline, Unknown, Waiting, Muted, Error;
 
     @get:StringRes val labelRes: Int get() = when (this) {
         NeedsYou -> R.string.designsystem_status_needs_you
@@ -332,6 +353,7 @@ enum class Status {
         Unknown -> R.string.designsystem_status_unknown
         Waiting -> R.string.designsystem_status_waiting
         Muted -> R.string.designsystem_status_muted
+        Error -> R.string.designsystem_status_error
     }
 
     /** The name in the page's language. */
@@ -351,3 +373,11 @@ fun statusTone(status: Status, darkTheme: Boolean): StatusTone =
 /** A diff's words that changed in a line (UI version 5, #3136): the add / delete colour, deeper than the line's own tint. */
 val PersonaPalette.diffAddWord: Color get() = diffAdd.copy(alpha = 0.30f)
 val PersonaPalette.diffDelWord: Color get() = diffDel.copy(alpha = 0.30f)
+
+/** The strength of a diff line's tint and of its changed words' (the tokens' alpha, the same in light and dark), for the styles with a diff hue of their own. */
+internal object DiffTintAlpha {
+    val addFill: Float get() = Tokens.Common.Light.Diff.addFill.alpha
+    val delFill: Float get() = Tokens.Common.Light.Diff.delFill.alpha
+    val addEmphasis: Float get() = Tokens.Common.Light.Diff.addEmphasis.alpha
+    val delEmphasis: Float get() = Tokens.Common.Light.Diff.delEmphasis.alpha
+}

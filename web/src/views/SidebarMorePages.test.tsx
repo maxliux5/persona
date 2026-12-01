@@ -4,15 +4,19 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// the feature modules (the health page is one: docs/web/web.md "Modules")
+import { MODULES } from "../modules";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 import { setSidebarCollapsed } from "../lib/layout";
-import { getSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
+import { getSidebarPrefs, resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
 import { reset } from "../lib/store";
 import { SidebarPagesGroup } from "./settings/SidebarPages";
 import { NavGrid, Sidebar, SidebarRail } from "./Sidebar";
+// the health module, when this run has it (the core-only lane, #13932, runs with no module)
+const HEALTH = MODULES.some((m) => m.id === "health");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -38,6 +42,7 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   reset();
+  resetSidebarPrefs();
   vi.unstubAllGlobals();
 });
 
@@ -48,20 +53,22 @@ describe("更多 in the sidebar", () => {
     expect(moreButton()).toBeUndefined();
   });
 
-  it("holds the pages put away, folded, and opens to them", async () => {
+  it.skipIf(!HEALTH)("holds the pages put away, folded, and opens to them", async () => {
     setPageShown("kb", false);
     setPageShown("health", false);
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const more = moreButton()!;
-    expect(more.textContent).toContain("2");
+    expect(more.textContent?.trim()).toBe("更多");
+    expect(more.getAttribute("aria-label")).toContain("2");
+    expect(more.getAttribute("title")).toContain("2");
     expect(more.getAttribute("aria-expanded")).toBe("false");
-    // the pages are still there, under the folded More (inert until it opens)
-    const kb = [...host.querySelectorAll("a")].find((a) => a.textContent?.includes("知识库"))!;
-    expect(kb.closest("[inert]")).not.toBeNull();
+    // the folded More holds its pages without drawing them (a folded group mounts no rows); opened, they are there
+    const kb = () => [...host.querySelectorAll("a")].find((a) => a.textContent?.includes("知识库"));
+    expect(kb()).toBeUndefined();
     act(() => more.click());
     expect(more.getAttribute("aria-expanded")).toBe("true");
-    expect(kb.closest("[inert]")).toBeNull();
+    expect(kb()!.closest("[inert]")).toBeNull();
     // Settings stays in the list
     expect(pageLinks()).toContain("设置");
   });
@@ -71,6 +78,22 @@ describe("更多 in the sidebar", () => {
     act(() => root.render(<Sidebar route={{ name: "kb" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     expect(moreButton()!.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("keeps More available for pages put away in an older arrangement", async () => {
+    setPageShown("inbox", false);
+    setPageShown("kb", false);
+    localStorage.setItem("sidebar.pages", JSON.stringify({ ...getSidebarPrefs(), more: false }));
+    act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
+    await flush();
+    expect(moreButton()).toBeTruthy();
+    expect(getSidebarPrefs()).not.toHaveProperty("more");
+    expect(pageLinks()).toContain("设置");
+    expect(pageLinks()).not.toContain("收件箱");
+    act(() => moreButton()!.click());
+    await flush();
+    expect(document.body.textContent).toContain("收件箱");
+    expect(document.body.textContent).toContain("知识库");
   });
 
   it("is a ⋯ on the rail that lists them", async () => {
@@ -104,12 +127,12 @@ describe("设置 › 通用 › 侧栏", () => {
   it("switches a page between the list and 更多, and 设置 cannot be switched off", async () => {
     act(() => root.render(<SidebarPagesGroup />));
     await flush();
-    const sw = (name: string) => host.querySelector<HTMLButtonElement>(`button[role="switch"][aria-label="「${name}」放在侧栏上"]`)!;
+    const sw = (name: string) => host.querySelector<HTMLButtonElement>(`button[role="switch"][aria-label="在侧边栏显示「${name}」"]`)!;
     expect(sw("知识库").getAttribute("aria-checked")).toBe("true");
     act(() => sw("知识库").click());
     expect(getSidebarPrefs().hidden).toEqual(["kb"]);
     expect(sw("知识库").getAttribute("aria-checked")).toBe("false");
-    expect(host.textContent).toContain("在「更多」里");
+    expect(host.textContent).toContain("位于「更多」中");
     expect(sw("设置").disabled).toBe(true);
     // a built-in page's line says where it is, not its badge's explanation
     const inbox = host.querySelector('li[data-page="inbox"]')!;
@@ -122,12 +145,22 @@ describe("设置 › 通用 › 侧栏", () => {
     const order = () => [...host.querySelectorAll("li[data-page]")].map((li) => li.getAttribute("data-page"));
     const first = order()[0]!;
     const second = order()[1]!;
-    const down = host.querySelector<HTMLButtonElement>(`li[data-page="${first}"] button[aria-label$="下移"]`)!;
+    const down = host.querySelector<HTMLButtonElement>(`li[data-page="${first}"] button[aria-label^="下移"]`)!;
     act(() => down.click());
     expect(order().slice(0, 2)).toEqual([second, first]);
     const reset = [...host.querySelectorAll("button")].find((b) => b.textContent === "恢复默认")!;
     act(() => reset.click());
     expect(order().slice(0, 2)).toEqual([first, second]);
     expect(getSidebarPrefs()).toEqual({ order: [], shown: [], hidden: [] });
+  });
+
+  it("has no hide-More control while keeping put-away pages in the normal list", async () => {
+    setPageShown("kb", false);
+    act(() => root.render(<SidebarPagesGroup />));
+    await flush();
+    expect(host.querySelector("[data-sidebar-more]")).toBeNull();
+    expect(host.textContent).not.toContain("显示「更多」");
+    expect(getSidebarPrefs().hidden).toEqual(["kb"]);
+    expect(host.textContent).toContain("位于「更多」中");
   });
 });

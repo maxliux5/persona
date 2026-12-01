@@ -47,6 +47,7 @@ type codexConn struct {
 	pending             map[int64]chan codexReply
 	asks                map[string]context.CancelFunc // server request id → the phone question waiting for it
 	turnID              string                        // the turn running, "" when idle
+	endedTurnID         string                        // the turn that already completed; its late started is not a new turn
 	files               map[string][]string           // fileChange item id → paths, for the approval card
 	closed              bool
 	threadID            string
@@ -54,6 +55,7 @@ type codexConn struct {
 	serviceTier         string
 	serviceTierRevision uint64
 	models              map[string]codexModelEfforts
+	loop                codexCompactionLoop // the running turn's compactions that made no room (#10278)
 }
 
 type codexReply struct {
@@ -91,6 +93,9 @@ func (c *codexConn) send(v any) error {
 
 // call sends a request and waits for its response (or the process ending, or ctx).
 func (c *codexConn) call(ctx context.Context, method string, params any, out any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()

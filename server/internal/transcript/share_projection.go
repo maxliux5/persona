@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 const ShareSourceLimit = 16 << 20
@@ -186,7 +187,11 @@ func projectShareBytes(ctx context.Context, data []byte, source, incarnation str
 				prompt = false
 			}
 		}
-		tree.add(treeRec{uuid: id, parent: e.ParentUUID, prompt: prompt, reply: e.Type == "assistant" && !e.IsSidechain, system: e.Type == "system", turnEnd: e.Type == "system" && e.Subtype == "turn_duration"})
+		round := false // a round of the background supervisor (branchTree.add, #7315)
+		for _, b := range blocks {
+			round = round || prompt && b.Type == "text" && prompts.IsSuperviseRound(b.Text)
+		}
+		tree.add(treeRec{uuid: id, parent: e.ParentUUID, prompt: prompt, reply: e.Type == "assistant" && !e.IsSidechain, system: e.Type == "system", turnEnd: e.Type == "system" && e.Subtype == "turn_duration", round: round})
 		records = append(records, shareRecord{entry: e, start: int64(start), end: int64(end), id: id, blocks: blocks, human: human})
 		start = end
 		if len(records) > 100000 {
@@ -253,7 +258,7 @@ func projectShareBytes(ctx context.Context, data []byte, source, incarnation str
 		for _, clean := range segments[:len(segments)-1] {
 			current.execution = append(current.execution, devicewire.ShareExecution{Kind: "text", Text: ShareDisplayText(clean)})
 		}
-		return add("turn:"+current.id, current.first, current.timestamp, devicewire.PublicShareMessage{Role: "assistant", Text: ShareDisplayText(final), Execution: current.execution})
+		return add("turn:"+current.id, current.first, current.timestamp, devicewire.PublicShareMessage{Role: devicewire.PublicShareRoleAssistant, Text: ShareDisplayText(final), Execution: current.execution})
 	}
 	for _, r := range records {
 		if tree.hidden[r.id] || r.entry.IsSidechain {
@@ -271,7 +276,7 @@ func projectShareBytes(ctx context.Context, data []byte, source, incarnation str
 			if err != nil {
 				omission("component_limit")
 			} else if text != "" {
-				if !add("human:"+r.id, r.start, e.Timestamp, devicewire.PublicShareMessage{Role: "user", Text: ShareDisplayText(text)}) {
+				if !add("human:"+r.id, r.start, e.Timestamp, devicewire.PublicShareMessage{Role: devicewire.PublicShareRoleUser, Text: ShareDisplayText(text)}) {
 					return deny("source_limit")
 				}
 			}

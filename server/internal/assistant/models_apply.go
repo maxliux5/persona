@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -14,18 +15,12 @@ import (
 // ---- what a node call runs on ----
 
 // applyModel fills params (a node call's: session.start, assistant.send…) with what purpose id runs on; a launcher,
-// model or effort already in params is this call's own pick. The permission mode is left as it is.
+// model, effort or permission_mode already in params is this call's own pick.
 func (s *Service) applyModel(ctx context.Context, id string, params map[string]any) error {
-	return s.applyModelOn(ctx, id, params, false)
+	return s.applyModelBinding(ctx, id, params, false)
 }
 
-// applyModelCLI is applyModel on the CLI whatever purpose id's runtime: the purpose's launcher and model for a guest
-// conversation, which never runs on the Agent SDK (its built-in tools cannot be taken away, node/assistant_guest.go).
-func (s *Service) applyModelCLI(ctx context.Context, id string, params map[string]any) error {
-	return s.applyModelOn(ctx, id, params, true)
-}
-
-func (s *Service) applyModelOn(ctx context.Context, id string, params map[string]any, cli bool) error {
+func (s *Service) applyModelBinding(ctx context.Context, id string, params map[string]any, launcherDefaultModel bool) error {
 	p, err := s.modelPurposeDef(ctx, id)
 	if err != nil {
 		return err
@@ -35,8 +30,9 @@ func (s *Service) applyModelOn(ctx context.Context, id string, params map[string
 		return err
 	}
 	params["launch"] = p.launch() // a caller cannot override the purpose's execution form
-	if name, _ := params["launcher"].(string); name != "" && launcherProvider(name) != b.Provider {
-		b = ModelBinding{Provider: launcherProvider(name), Runtime: b.Runtime}
+	launcher, _ := params["launcher"].(string)
+	if launcher != "" && launcherProvider(launcher) != b.Provider {
+		b = ModelBinding{Provider: launcherProvider(launcher)}
 	}
 	if b.Model != "" && strings.HasPrefix(b.Provider, "launcher.") && !proto.ValidModelID(b.Model) {
 		// Configured before a launcher's model was held to the model id rule (#1644; Model configuration refuses it as
@@ -46,16 +42,99 @@ func (s *Service) applyModelOn(ctx context.Context, id string, params map[string
 	}
 	if model, _ := params["model"].(string); strings.TrimSpace(model) != "" {
 		b.Model = strings.TrimSpace(model) // this call's pick: finishModel refuses one that is no model id
+		if !proto.IsOrchestratorModelID(b.Model) {
+			b.Orchestrator = proto.OrchestratorConfig{}
+		}
 	} else {
-		delete(params, "model") // none picked ("" or blanks): the binding's
+		delete(params, "model")
+		if launcherDefaultModel {
+			b.Model = "" // the parent explicitly ran without a model override
+		}
+	}
+	if id == "agent.new" && b.Model != "" {
+		if _, set := params["explicit_model"]; !set {
+			// The model new Agents run on is named for this start as concretely as a tier's: a managed gateway node
+			// keeps it instead of dropping a Claude ID it only took for a default (node launcher_settings.go).
+			params["explicit_model"] = b.Model
+		}
+	}
+	if rawOrch, hasOrch := params["orchestrator"]; hasOrch {
+		orch, err := parseOrchestratorParam(rawOrch)
+		if err != nil {
+			return err
+		}
+		if orch != nil {
+			b.Orchestrator = orch.Value()
+		} else {
+			b.Orchestrator = proto.OrchestratorConfig{}
+		}
 	}
 	if effort, _ := params["effort"].(string); effort != "" {
 		b.Effort = effort
+	} else if native, _ := params["launcher_default_effort"].(bool); id == "agent.new" && native && launcher != "" {
+		b.Effort = ""
 	}
-	if cli {
-		b.Runtime = ""
+	if mode, _ := params["permission_mode"].(string); strings.TrimSpace(mode) != "" {
+		b.PermissionMode = strings.TrimSpace(mode)
 	}
 	return s.finishModel(ctx, id, params, b)
+}
+
+func parseOrchestratorParam(raw any) (*proto.OrchestratorConfig, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	switch v := raw.(type) {
+	case *proto.OrchestratorConfig:
+		if err := v.Validate(); err != nil {
+			return nil, err
+		}
+		return v.Normalized(), nil
+	case proto.OrchestratorConfig:
+		if err := v.Validate(); err != nil {
+			return nil, err
+		}
+		return v.Normalized(), nil
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		var cfg proto.OrchestratorConfig
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			return nil, err
+		}
+		if err := cfg.Validate(); err != nil {
+			return nil, err
+		}
+		return cfg.Normalized(), nil
+	}
+}
+
+// withNewConversationProfile puts the profile the main chat's settings start new conversations in (#4633) into a new
+// conversation's params (assistant.send, assistant.warm): only when the start names none of its own, and only for
+// Claude Code, the one agent with profiles. True when it did, so a node too old for config_dir can be asked again
+// without it. Nothing else is told it: an existing conversation keeps the profile it was started in.
+//
+// The setting is read from the main chat whatever purpose the conversation starts under: only `assistant` stores it,
+// and a purpose that inherits from Agents (an extension's lark.agent) would otherwise resolve without it and start in
+// Persona's own, possibly signed-out profile (#10859). startOn leaves out guests and the Inbox AI twin.
+func (s *Service) withNewConversationProfile(ctx context.Context, machine string, params map[string]any) bool {
+	if _, asked := params["config_dir"]; asked {
+		return false
+	}
+	b, err := s.resolveModel(ctx, "assistant")
+	if err != nil || b.ConfigDir == "" {
+		return false
+	}
+	if used, _ := params["launcher"].(string); used != "" && used != "claude" {
+		// One hidden from the pickers still runs what it runs (withUnhidden, as startOn reads it).
+		if agent := s.launcherAgent(withUnhidden(ctx, used), machine, used); agent != "" && agent != "claude" {
+			return false
+		}
+	}
+	params["config_dir"] = b.ConfigDir
+	return true
 }
 
 // applyPickedModel is applyModel for a launcher/model picked for one send (the chat's menu): with no model the
@@ -74,12 +153,15 @@ func (s *Service) applyPickedModel(ctx context.Context, params map[string]any) e
 	if e, _ := params["effort"].(string); e != "" {
 		b.Effort = e
 	}
-	// A pick is a launcher and model for one message; the runtime stays the main chat's.
-	configured, err := s.resolveModel(ctx, "assistant")
-	if err != nil {
-		return err
+	if rawOrch, hasOrch := params["orchestrator"]; hasOrch {
+		orch, err := parseOrchestratorParam(rawOrch)
+		if err != nil {
+			return err
+		}
+		if orch != nil {
+			b.Orchestrator = orch.Value()
+		}
 	}
-	b.Runtime = configured.Runtime
 	return s.finishModel(ctx, "assistant", params, b)
 }
 
@@ -87,6 +169,7 @@ func (s *Service) applyPickedModel(ctx context.Context, params map[string]any) e
 // A launcher's model goes to the agent as --model, so it has to be a model id (#1644): a call's own pick that is not
 // one is refused here (a configured one that is not was dropped by applyModel).
 func (s *Service) finishModel(ctx context.Context, id string, params map[string]any, b ModelBinding) error {
+	delete(params, "external")
 	name, ok := strings.CutPrefix(b.Provider, "launcher.")
 	if !ok {
 		if strings.HasPrefix(id, "plugin.") {
@@ -94,6 +177,11 @@ func (s *Service) finishModel(ctx context.Context, id string, params map[string]
 			return nil
 		}
 		return i18n.Err("assistant-models.err_not_launcher")
+	}
+	if externalProvider(b.Provider) {
+		if err := s.applyExternalScope(ctx, id, params, b); err != nil {
+			return err
+		}
 	}
 	if err := checkModelID(b.Model); err != nil {
 		return err
@@ -105,20 +193,48 @@ func (s *Service) finishModel(ctx context.Context, id string, params map[string]
 			return i18n.Err("assistant-models.err_api_as_launcher")
 		}
 	}
-	if b.Runtime != "" {
-		params["runtime"] = b.Runtime
-	} else {
-		delete(params, "runtime") // the CLI: nothing a caller left
-	}
+	// Every assistant conversation runs on Claude Code's CLI: a "runtime" a caller left never reaches the node (an
+	// older node would read "agentsdk" as the Agent SDK).
+	delete(params, "runtime")
 	params["launcher"] = name
 	if b.Model != "" {
 		params["model"] = b.Model
 	}
-	if b.Effort != "" {
+	if proto.IsOrchestratorModelID(b.Model) {
+		b.Effort = ""
+		delete(params, "effort")
+	} else if b.Effort != "" {
 		params["effort"] = b.Effort
 	}
+	if err := b.Orchestrator.Validate(); err != nil {
+		return err
+	}
+	if !(&b.Orchestrator).Empty() {
+		if b.Model != "" && !proto.IsOrchestratorModelID(b.Model) {
+			return errors.New("orchestrator planner and executor settings require an Orchestrator model")
+		}
+		params["orchestrator"] = b.Orchestrator.Ptr()
+	} else {
+		delete(params, "orchestrator")
+	}
+	if b.PermissionMode != "" {
+		params["permission_mode"] = b.PermissionMode
+	}
+	if _, done := params["exec"]; !done && !externalProvider(b.Provider) {
+		s.withBindingTurn(ctx, params, name, b.Model, b.Effort)
+	}
+	// The profile and permission mode new conversations start in are not what a running process runs on (#4633): choosing one restarts nothing.
+	b.ConfigDir = ""
+	b.PermissionMode = ""
 	raw, _ := json.Marshal(b)
 	sum := sha256.Sum256(append([]byte(s.modelBindingFingerprint(ctx, b)), raw...))
 	params["model_fingerprint"] = hex.EncodeToString(sum[:])
+	// proc_fingerprint is model_fingerprint as a process key (docs/assistant/execution-spec.md, "Switch levels"):
+	// without the model and effort, which a node switches in the running process, and without the launcher's model
+	// list. A node from before reads only model_fingerprint and restarts on them as it always did.
+	b.Model, b.Effort, b.Orchestrator = "", "", proto.OrchestratorConfig{}
+	raw, _ = json.Marshal(b)
+	sum = sha256.Sum256(append([]byte(s.processBindingFingerprint(ctx, b)), raw...))
+	params["proc_fingerprint"] = hex.EncodeToString(sum[:])
 	return nil
 }

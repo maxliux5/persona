@@ -32,7 +32,7 @@ enum AssistantScheduleText {
         return String(localized: "Every \(list)")
     }
 
-    /// The rule in words, as Reminders says it: "Every weekday 9:00 AM" / "Every Day 9:30 PM" / "Every Fri 5:00 PM" /
+    /// The rule in words: "Every weekday at 09:00" / "Every Day at 21:30" / "Every Fri at 17:00" /
     /// "Every 30 min" / "Once · Today 15:30" / "0 10 1 * * · At 10:00, on day 1 of the month".
     static func sentence(_ r: APIClient.ScheduledTask) -> String {
         switch r.repeats {
@@ -48,7 +48,7 @@ enum AssistantScheduleText {
         else if d == [6, 7] { days = String(localized: "Every weekend") }
         else { let list = dayList(d); days = String(localized: "Every \(list)") }
         let time = clock(r.time)
-        return String(localized: "\(days) \(time)", comment: "Repeat rule and time of day, e.g. Every weekday 9:00 AM")
+        return String(localized: "\(days) at \(time)", comment: "Repeat rule and 24-hour time of day, e.g. Every weekday at 09:00")
     }
 
     /// A cron task's rule: its expression, then the hub's words for it (first, so a one-line row always shows the
@@ -59,21 +59,13 @@ enum AssistantScheduleText {
         return String(localized: "\(cron) · \(text)")
     }
 
-    /// "09:00" → "9:00 AM", "21:30" → "9:30 PM", "00:15" → "12:15 AM".
+    /// A daily task's time the way `hm` writes a moment, 24-hour in every language: "09:00", "21:30", "00:15"
+    /// (#7499). The next and last runs on the same row come from `hm`, so a 12-hour rule beside them read one moment two
+    /// ways; the web says it the same way (`clockLabel`). Anything that is not a time of day stays as it came.
     static func clock(_ hhmm: String) -> String {
-        let parts = hhmm.split(separator: ":").compactMap { Int($0) }
-        guard parts.count == 2 else { return hhmm }
-        let (h, m) = (parts[0], parts[1])
-        let h12 = h % 12 == 0 ? 12 : h % 12
-        let time = String(format: "%d:%02d", h12, m)
-        return switch h {
-        case 0..<5: String(localized: "\(time) AM [Assistant Proactive Views 44e8c1]", comment: "12-hour time, 0:00–4:59")
-        case 5..<9: String(localized: "\(time) AM [Assistant Proactive Views 699a88]", comment: "12-hour time, 5:00–8:59")
-        case 9..<12: String(localized: "\(time) AM [Assistant Proactive Views 125b02]", comment: "12-hour time, 9:00–11:59")
-        case 12..<13: String(localized: "\(time) PM [Assistant Proactive Views 989511]", comment: "12-hour time, 12:00–12:59")
-        case 13..<18: String(localized: "\(time) PM [Assistant Proactive Views c3a451]", comment: "12-hour time, 13:00–17:59")
-        default: String(localized: "\(time) PM [Assistant Proactive Views af60c6]", comment: "12-hour time, 18:00–23:59")
-        }
+        let parts = hhmm.split(separator: ":", omittingEmptySubsequences: false).map { Int($0) }
+        guard parts.count == 2, let h = parts[0], let m = parts[1], (0..<24).contains(h), (0..<60).contains(m) else { return hhmm }
+        return String(format: "%02d:%02d", h, m)
     }
 
     /// The day part of a moment: "Today" / "Tomorrow" / "Yesterday" / "Wed" / "Nov 2".
@@ -516,6 +508,8 @@ struct AssistantTaskEditor: View {
     @State private var confirmBypass = false
     @State private var deleted = false
     @State private var runs: [APIClient.ScheduleRun] = []
+    /// The kind whose Remove under Starts Without Asking is on its way (#8045).
+    @State private var ungranting: String?
     /// Presented as the "new task" sheet: nothing is saved unless Add (or Run Now) is tapped.
     private let creating: Bool
     /// The task as the sheet opened: Cancel asks first once it differs (Mac).
@@ -548,6 +542,10 @@ struct AssistantTaskEditor: View {
     private var machineID: String { model.assistantConfig?.machineID ?? model.hubMachineID }
 
     var body: some View {
+        ScrollViewReader { proxy in form(proxy) }
+    }
+
+    private func form(_ proxy: ScrollViewProxy) -> some View {
         Form {
             Section {
                 TextField(draft.repeats == .once ? String(localized: "Title (optional)") : String(localized: "Title, e.g. “Morning briefing”"), text: $draft.title)
@@ -555,21 +553,15 @@ struct AssistantTaskEditor: View {
             }
             whenSection
             Section {
-                #if os(macOS)
-                // A grouped Mac form shows a titled field as label + trailing value: the prompt took the right half.
-                TextField(String(localized: "What should Persona do?"), text: $draft.prompt, prompt: Text("What should Persona do?"), axis: .vertical)
-                    .labelsHidden()
-                    .lineLimit(8...)
-                #else
                 TextField(String(localized: "What should Persona do?"), text: $draft.prompt, axis: .vertical)
                     .lineLimit(8...)
-                #endif
             } header: {
                 Text("Prompt")
             } footer: {
                 Text("Write it as you would in a chat: what to look at and how to report. It can use schedule_followup to set up one-time follow-ups, like 10 minutes before a meeting.")
             }
             runsWithSection
+            if let grant = saved?.startGrant, !grant.kinds.isEmpty { startGrantSection(grant) }
             if showsPush { pushSection }
             if showsInbox { inboxSection }
             conversationSection
@@ -625,15 +617,12 @@ struct AssistantTaskEditor: View {
         .sheetCancel(unsaved: !Self.same(opened, draft), when: creating) { dismiss() }
         .toolbar {
             if creating {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Add [Beautiful U I Bridge 7a8a11]") {
-                        Task { if await persist(leaving: false) != nil { dismiss() } }
-                    }
-                    .disabled(!isValid || running)
+                SheetConfirm(id: "schedule-add", disabled: !isValid || running) {
+                    Task { if await persist(leaving: false) != nil { dismiss() } }
                 }
             }
         }
-        .confirmationDialog("Delete “\(AssistantScheduleText.title(draft))”?", isPresented: $confirmDelete, titleVisibility: .visible) {
+        .accessibleConfirmationDialog("Delete “\(AssistantScheduleText.title(draft))”?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
                 guard let s = saved else { return }
                 deleted = true
@@ -655,8 +644,62 @@ struct AssistantTaskEditor: View {
             runs = (try? await api.scheduleRuns(ref: id)) ?? []
         }
         #if DEBUG
-        .onAppear { if UserDefaults.standard.string(forKey: "openAssistantPage") == "bypassTask" { confirmBypass = true } }
+        .onAppear {
+            if UserDefaults.standard.string(forKey: "openAssistantPage") == "bypassTask" { confirmBypass = true }
+            if StartGrantSample.on, saved != nil, saved?.startGrant == nil {
+                saved?.startGrant = APIClient.StartGrant(keys: StartGrantSample.kinds)
+                Task { try? await Task.sleep(for: .milliseconds(600)); proxy.scrollTo(Self.startGrantID, anchor: .center) }
+            }
+        }
         #endif
+    }
+
+    /// Starts without asking (#8045): the kinds of task this task's own runs start without the plan card, each with Remove.
+    /// Not drawn while there are none: only ticking it on one of its runs' cards adds one.
+    private static let startGrantID = "task.startGrant"
+
+    private func startGrantSection(_ grant: APIClient.StartGrant) -> some View {
+        Section {
+            ForEach(grant.kinds, id: \.key) { kind in
+                let place = [kind.machine.isEmpty ? nil : TaskPlace.machineName(kind.machine), kind.folder].compactMap { $0 }.joined(separator: " · ")
+                HStack(spacing: Theme.Space.m) {
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(place).font(Theme.Font.body).lineLimit(2).truncationMode(.middle)
+                        Text(kind.readonly ? String(localized: "Read-only [Start Grant]") : String(localized: "Can edit files"))
+                            .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: Theme.Space.s)
+                    if ungranting == kind.key {
+                        ProgressView()
+                    } else {
+                        Button(role: .destructive) { Task { await removeGrant(kind.key) } } label: {
+                            Text("Remove [Start Grant]").lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(ungranting != nil)
+                        .accessibilityLabel(String(localized: "Remove \(place)"))
+                    }
+                }
+            }
+        } header: {
+            Text("Starts without asking").id(Self.startGrantID)
+        } footer: {
+            Text("Tasks of these kinds that this scheduled task hands out start without your OK, unless that run read mail, Inbox or web pages. Changing its instructions or where it runs clears this list.")
+        }
+    }
+
+    private func removeGrant(_ kind: String) async {
+        guard let id = saved?.id, let api = model.api, ungranting == nil else { return }
+        ungranting = kind
+        defer { ungranting = nil }
+        do {
+            let t = try await api.revokeStartGrant(task: id, kind: kind)
+            // only the grant: what is being edited stays as it is
+            withAnimation(Theme.Motion.standard) { saved?.startGrant = t.startGrant }
+            Haptics.success()
+        } catch {
+            model.show(error)
+        }
     }
 
     /// Where runs go (docs/assistant/assistant.md「Scheduled tasks」): the conversation it came from (Continue in Original Chat), else the task's own
@@ -807,11 +850,7 @@ struct AssistantTaskEditor: View {
             } else {
                 switch draft.repeats {
                 case .once: Text("Runs once at the set time, then leaves the list (it stays in the run history).")
-                #if os(macOS)
-                case .daily: Text("\(AssistantScheduleText.repeats(draft.weekdays)) at \(draft.time), in your time zone.")
-                #else
                 case .daily: Text("\(AssistantScheduleText.repeats(draft.weekdays)) at \(draft.time), in your phone's time zone.")
-                #endif
                 case .interval: Text("Runs \(AssistantScheduleText.every(draft.everyMinutes)), counting from when it's saved.")
                 case .cron: Text("Runs when its cron expression matches, in your time zone. To change the expression, edit it in Persona on the web or ask Persona.")
                 }
@@ -1037,46 +1076,81 @@ struct AssistantCompactLabel: LabelStyle {
 
 // MARK: - Memory
 
-/// One memory file split into its frontmatter and body.
+/// One memory from the hub. Raw notes from older hubs can still be read during a rolling upgrade.
 struct AssistantMemoryEntry: Identifiable, Hashable {
-    var file: APIClient.MemoryFile
-    var name: String?
-    var description: String?
-    var type: String?
-    var body: String
+    let file: APIClient.MemoryFile
+    let title: String
+    let description: String?
+    let type: String?
+    let body: String
     var id: String { file.name }
 
     static let index = "MEMORY.md"
+    static let categories = ["", "user", "feedback", "project", "reference"]
 
-    init(_ file: APIClient.MemoryFile) {
+    init(_ file: APIClient.MemoryFile, title: String? = nil, hook: String? = nil) {
         self.file = file
-        body = file.content
-        let lines = file.content.components(separatedBy: "\n")
-        guard lines.first?.trimmingCharacters(in: .whitespaces) == "---",
-              let end = lines.dropFirst().firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "---" }) else { return }
-        for line in lines[1..<end] {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let key = line[..<colon].trimmingCharacters(in: .whitespaces)
-            var value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if value.count >= 2, let q = value.first, q == "\"" || q == "'", value.last == q { value = String(value.dropFirst().dropLast()) }
-            guard !value.isEmpty else { continue }
-            switch key { // `type` sits under `metadata:` (indented); older files have it at the top level
-            case "name": name = value
-            case "description": description = value
-            case "type": type = value
-            default: break
-            }
+        if let card = file.card {
+            self.title = card.title
+            description = card.description
+            type = card.category
+            body = card.body
+            return
         }
-        body = lines[(end + 1)...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let raw = file.content.hasPrefix("\u{FEFF}") ? String(file.content.dropFirst()) : file.content
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var fields: [String: String] = [:]
+        if lines.first?.trimmingCharacters(in: .whitespaces) == "---",
+           let end = lines.dropFirst().firstIndex(where: {
+               ($0.hasPrefix("---") || $0.hasPrefix("...")) && ["---", "..."].contains($0.trimmingCharacters(in: .whitespaces))
+           }) {
+            for line in lines[1..<end] {
+                guard let colon = line.firstIndex(of: ":") else { continue }
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces)
+                var value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if value.count >= 2, let quote = value.first, quote == "\"" || quote == "'", value.last == quote {
+                    value = String(value.dropFirst().dropLast())
+                }
+                if !value.isEmpty { fields[key] = value }
+            }
+            body = lines[(end + 1)...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            body = file.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let stem = file.name.hasSuffix(".md") ? String(file.name.dropLast(3)) : file.name
+        self.title = title ?? fields["title"] ?? fields["name"] ?? stem.replacingOccurrences(of: "[-_]+", with: " ", options: .regularExpression)
+        description = fields["description"] ?? hook
+        type = fields["type"]
     }
 
-    var typeTitle: String? {
+    static func list(_ files: [APIClient.MemoryFile]) -> [Self] {
+        let indexText = files.first { $0.name == index }?.content ?? ""
+        var titles: [String: (title: String, hook: String?)] = [:]
+        for line in indexText.split(whereSeparator: \.isNewline) {
+            guard let open = line.firstIndex(of: "["), let close = line[open...].firstIndex(of: "]"),
+                  line[close...].hasPrefix("]("), let paren = line[close...].firstIndex(of: ")") else { continue }
+            let title = line[line.index(after: open)..<close].trimmingCharacters(in: .whitespaces)
+            let name = String(line[line.index(close, offsetBy: 2)..<paren])
+            let hook = line[line.index(after: paren)...].drop { "—–-: ".contains($0) }.trimmingCharacters(in: .whitespaces)
+            if !title.isEmpty { titles[name] = (title, hook.isEmpty ? nil : hook) }
+        }
+        return files.filter { $0.name != index }.sorted {
+            let a = $0.updatedAt ?? .distantPast, b = $1.updatedAt ?? .distantPast
+            return a == b ? $0.name < $1.name : a > b
+        }.map { file in
+            Self(file, title: titles[file.name]?.title, hook: titles[file.name]?.hook)
+        }
+    }
+
+    static func categoryTitle(_ type: String) -> String {
         switch type {
+        case "": String(localized: "Uncategorized")
         case "user": String(localized: "User", comment: "Memory kind")
         case "feedback": String(localized: "Feedback", comment: "Memory kind")
         case "project": String(localized: "Project", comment: "Memory kind")
         case "reference": String(localized: "Reference", comment: "Memory kind")
-        default: type
+        default: String(localized: "Other")
         }
     }
 
@@ -1092,113 +1166,122 @@ struct AssistantMemoryEntry: Identifiable, Hashable {
 }
 
 struct AssistantMemoryView: View {
+    @Environment(AppModel.self) private var model
     @State private var page: AssistantMemoryModel
+    @State private var dreaming = MemoryDreamingModel()
     /// The health space's memory (Health › Health Memory, docs/assistant/health.md) instead of the assistant's.
     private var health: Bool { page.space == Session.healthSpace }
+    private var showDreaming: Bool { !health && dreaming.value != nil }
+
+    /// The current hub and assistant together: either one can move a still-open memory view to another settings scope.
+    private struct DreamingScope: Equatable {
+        var hub: String?
+        var assistant: Int
+    }
 
     init(space: String? = nil) { _page = State(initialValue: AssistantMemoryModel(space: space)) }
     @State private var pendingDelete: AssistantMemoryEntry?
     @State private var debugOpen: AssistantMemoryEntry?
 
-    private var files: [APIClient.MemoryFile] { page.files }
-    private var loaded: Bool { page.loaded }
-    private var error: String? { page.error }
-
-    private var entries: [AssistantMemoryEntry] {
-        files.filter { $0.name != AssistantMemoryEntry.index }.map(AssistantMemoryEntry.init)
-            .sorted { ($0.file.updatedAt ?? .distantPast) > ($1.file.updatedAt ?? .distantPast) }
-    }
-    private var index: APIClient.MemoryFile? { files.first { $0.name == AssistantMemoryEntry.index } }
-
-    /// The index lines "- [Title](file.md) — description", by file: friendlier titles than the slugs in the frontmatter.
-    private var indexTitles: [String: (title: String, hook: String?)] {
-        guard let index else { return [:] }
-        var out: [String: (String, String?)] = [:]
-        for line in index.content.split(whereSeparator: \.isNewline) {
-            guard let open = line.firstIndex(of: "["), let close = line[open...].firstIndex(of: "]"),
-                  line[close...].hasPrefix("]("), let paren = line[close...].firstIndex(of: ")") else { continue }
-            let title = String(line[line.index(after: open)..<close])
-            let file = String(line[line.index(close, offsetBy: 2)..<paren])
-            let rest = line[line.index(after: paren)...].trimmingCharacters(in: .whitespaces)
-            let hook = rest.drop { "—–-: ".contains($0) }.trimmingCharacters(in: .whitespaces)
-            out[file] = (title, hook.isEmpty ? nil : hook)
-        }
-        return out
-    }
-
     var body: some View {
-        let entries = entries, titles = indexTitles
         List {
-            if !entries.isEmpty {
+            if showDreaming {
                 Section {
-                    ForEach(entries) { e in
-                        let t = titles[e.file.name]
+                    Toggle(isOn: Binding(
+                        get: { dreaming.value ?? false },
+                        set: { on in Task { await dreaming.set(on) } }
+                    )) {
+                        Label("Consolidate Preferences Into Memory", systemImage: Theme.Icon.memory)
+                    }
+                    .disabled(dreaming.saving)
+                    .accessibilityIdentifier("assistant-memory-dreaming")
+                } footer: {
+                    Text("Off by default. Runs at most once a day using your Information processing model, looking only at recent messages you wrote in the main chat (never Health, other chats, or tool output). You can edit or delete the resulting note here anytime.")
+                }
+            }
+            if !page.entries.isEmpty {
+                Section {
+                    ForEach(page.entries) { entry in
                         NavigationLink {
-                            AssistantMemoryDetail(entry: e, title: t?.title, space: page.space, onSaved: { await load() })
+                            AssistantMemoryDetail(initial: entry, page: page)
                         } label: {
-                            row(e, title: t?.title ?? e.name ?? e.file.name, detail: e.description ?? t?.hook)
+                            row(entry)
                         }
-                        .swipeActions(edge: .trailing) {
-                            Button { pendingDelete = e } label: { Label("Delete", systemImage: Theme.Icon.delete) }.tint(Theme.danger)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button { pendingDelete = entry } label: { Label("Delete", systemImage: Theme.Icon.delete).lineLimit(1) }
+                                .tint(Theme.danger)
                         }
-                        #if os(macOS)
-                        // A swipe needs a trackpad: the right click deletes too.
-                        .contextMenu {
-                            Button(role: .destructive) { pendingDelete = e } label: { Label("Delete", systemImage: Theme.Icon.delete) }
-                        }
-                        #endif
                     }
                 } footer: {
                     Text(health ? String(localized: "What's noted in health chats is read only by health chats; Persona's other chats can't see it. Fix anything wrong right here, or tell it in a health chat.")
-                                : String(localized: "What Persona remembers, one file per memory, read at the start of each new chat. Fix anything that's wrong here, or tell it in a chat."))
+                                : String(localized: "Review what Persona remembers here or correct it in a chat."))
                 }
-            }
-            if let index, !entries.isEmpty {
-                Section {
-                    NavigationLink {
-                        AssistantMemoryDetail(entry: AssistantMemoryEntry(index), title: String(localized: "Index"), space: page.space, onSaved: nil)
-                    } label: {
-                        Label { Text("Index").foregroundStyle(Color.primary) } icon: { ThemedIcon(Theme.Icon.list) }
+            } else if showDreaming {
+                if !page.loaded {
+                    Section {
+                        HStack {
+                            Spacer()
+                            ProgressView()
+                            Spacer()
+                        }
                     }
-                } footer: {
-                    Text("MEMORY.md: the table of contents Persona keeps itself; it's updated when you delete a memory.")
+                } else if let error = page.error {
+                    Section {
+                        ContentUnavailableView("Couldn't Load Memory", systemImage: Theme.Icon.error, description: Text(error))
+                    }
+                } else {
+                    Section {
+                        ContentUnavailableView("No Memories Yet", systemImage: Theme.Icon.memory,
+                                               description: Text("Persona keeps your preferences and the corrections you've made here."))
+                    }
                 }
             }
         }
         .themedPage()
         .overlay {
-            if !loaded {
-                ProgressView()
-            } else if let error, files.isEmpty {
-                ContentUnavailableView("Couldn't Load Memory", systemImage: Theme.Icon.error, description: Text(error))
-            } else if entries.isEmpty {
-                ContentUnavailableView("No Memories Yet", systemImage: Theme.Icon.memory,
-                                       description: Text(health ? String(localized: "Goals, allergies, medications and more noted in health chats appear here.")
-                                                                : String(localized: "Persona keeps your preferences and the corrections you've made here.")))
+            if !showDreaming {
+                if !page.loaded {
+                    ProgressView()
+                } else if let error = page.error, page.entries.isEmpty {
+                    ContentUnavailableView("Couldn't Load Memory", systemImage: Theme.Icon.error, description: Text(error))
+                } else if page.entries.isEmpty {
+                    ContentUnavailableView("No Memories Yet", systemImage: Theme.Icon.memory,
+                                           description: Text(health ? String(localized: "Goals, allergies, medications and more noted in health chats appear here.")
+                                                                    : String(localized: "Persona keeps your preferences and the corrections you've made here.")))
+                }
             }
         }
         .pageTitle(health ? String(localized: "Health Memory") : String(localized: "Memory [Assistant Profile View 7a6335]"))
-        .confirmationDialog("Delete This Memory?", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
-                            titleVisibility: .visible, presenting: pendingDelete) { e in
-            Button("Delete", role: .destructive) { Task { await delete(e) } }
-        } message: { e in
-            Text("\(health ? String(localized: "Health Chats") : "Persona") will no longer remember “\(titles[e.file.name]?.title ?? e.name ?? e.file.name)”.")
+        .accessibleConfirmationDialog("Delete This Memory?", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+                                      titleVisibility: .visible, presenting: pendingDelete) { entry in
+            Button("Delete", role: .destructive) { Task { await page.delete(entry.id) } }
+        } message: { entry in
+            Text("\(health ? String(localized: "Health Chats") : "Persona") will no longer remember “\(entry.title)”.")
         }
-        .navigationDestination(item: $debugOpen) { e in
-            AssistantMemoryDetail(entry: e, title: titles[e.file.name]?.title, space: page.space, onSaved: { await load() })
-        }
+        .navigationDestination(item: $debugOpen) { AssistantMemoryDetail(initial: $0, page: page) }
         .task { await load() }
         .refreshable { await load() }
+        .onChange(of: DreamingScope(hub: model.hub?.group, assistant: model.assistantSwitches)) {
+            Task {
+                if health {
+                    await page.restart()
+                } else {
+                    async let memory: Void = page.restart()
+                    async let dreamingState: Void = dreaming.restart()
+                    _ = await (memory, dreamingState)
+                }
+            }
+        }
     }
 
-    private func row(_ e: AssistantMemoryEntry, title: String, detail: String?) -> some View {
+    private func row(_ entry: AssistantMemoryEntry) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-                Text(title).font(Theme.Font.heading).lineLimit(1)
-                Spacer(minLength: 4)
-                if let t = e.typeTitle { AssistantMemoryTag(title: t, color: e.typeColor) }
+                Text(entry.title).font(Theme.Font.heading).lineLimit(1)
+                Spacer(minLength: Theme.Space.xs)
+                AssistantMemoryTag(title: AssistantMemoryEntry.categoryTitle(entry.type ?? ""), color: entry.typeColor)
             }
-            if let detail {
+            if let detail = entry.description {
                 Text(detail).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(2)
             }
         }
@@ -1206,15 +1289,19 @@ struct AssistantMemoryView: View {
     }
 
     private func load() async {
-        await page.load()
+        if health {
+            await page.load()
+        } else {
+            async let memory: Void = page.load()
+            async let dreamingState: Void = dreaming.load()
+            _ = await (memory, dreamingState)
+        }
         #if DEBUG
         if ["memoryFile", "memoryEdit"].contains(UserDefaults.standard.string(forKey: "openAssistantPage")), debugOpen == nil {
-            debugOpen = entries.first
+            debugOpen = page.entries.first
         }
         #endif
     }
-
-    private func delete(_ e: AssistantMemoryEntry) async { await page.delete(e.file.name) }
 }
 
 struct AssistantMemoryTag: View {
@@ -1223,7 +1310,7 @@ struct AssistantMemoryTag: View {
 
     var body: some View {
         if AppStyle.current.usesBeautifulUI {
-            BUIHueTag(title, base: color) // the kind's words on its own tint
+            BUIHueTag(title, base: color)
         } else {
             Text(title)
                 .font(Theme.Font.labelStrong)
@@ -1236,121 +1323,146 @@ struct AssistantMemoryTag: View {
     }
 }
 
-/// One memory, rendered; Edit opens the whole file (frontmatter included) as plain text. `onSaved == nil`: read-only.
 struct AssistantMemoryDetail: View {
-    @Environment(AppModel.self) private var model
-    @State var entry: AssistantMemoryEntry
-    var title: String?
-    /// Whose memory it is (`AssistantMemoryModel.space`): saved back to the same one.
-    var space: String? = nil
-    var onSaved: (() async -> Void)?
-    @State private var editing = false
+    @Environment(\.dismiss) private var dismiss
+    let initial: AssistantMemoryEntry
+    let page: AssistantMemoryModel
+    @State private var editingEntry: AssistantMemoryEntry?
+    @State private var confirmingDelete = false
+    @State private var deleting = false
+
+    private var entry: AssistantMemoryEntry { page.entries.first { $0.id == initial.id } ?? initial }
+    private var health: Bool { page.space == Session.healthSpace }
 
     var body: some View {
+        let entry = entry
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
-                if onSaved != nil {
-                    VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                        HStack(spacing: Theme.Space.s) {
-                            if let t = entry.typeTitle { AssistantMemoryTag(title: t, color: entry.typeColor) }
-                            if let at = entry.file.updatedAt {
-                                Text("Updated \(Fmt.relative(at))").font(Theme.Font.label).foregroundStyle(.secondary)
-                            }
-                        }
-                        if let d = entry.description {
-                            Text(d).font(Theme.Font.secondary).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                    HStack(spacing: Theme.Space.s) {
+                        AssistantMemoryTag(title: AssistantMemoryEntry.categoryTitle(entry.type ?? ""), color: entry.typeColor)
+                        if let at = entry.file.updatedAt {
+                            Text("Updated \(Fmt.relative(at))").font(Theme.Font.label).foregroundStyle(.secondary)
                         }
                     }
-                    Divider()
+                    if let description = entry.description {
+                        Text(description).font(Theme.Font.secondary).foregroundStyle(.secondary)
+                    }
+                    Text(entry.body.isEmpty ? String(localized: "(Empty)") : entry.body)
+                        .font(Theme.Font.body)
+                        .textSelection(.enabled)
                 }
-                Markdown(entry.body.isEmpty ? String(localized: "(Empty)") : Links.markdown(entry.body))
-                    .markdownTheme(.persona)
-                    .textSelection(.enabled)
-                    .environment(\.openURL, OpenURLAction { url in
-                        #if os(macOS)
-                        url.scheme == nil ? .discarded : LinkPolicy.system(url) // NSWorkspace would run any scheme
-                        #else
-                        url.scheme == nil ? .discarded : .systemAction
-                        #endif
-                    })
-                Text(entry.file.name).font(Theme.Font.code).foregroundStyle(.tertiary).padding(.top, Theme.Space.s)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(Theme.Space.l)
+                .surface(in: .rect(cornerRadius: Theme.Radius.card))
+                if entry.file.card?.revision == nil {
+                    Text("Editing isn't available for this memory.").font(Theme.Font.secondary).foregroundStyle(.secondary)
+                }
+                Button(role: .destructive) { confirmingDelete = true } label: {
+                    Label("Delete", systemImage: Theme.Icon.delete).lineLimit(1)
+                        .tapTargetHeight()
+                }
+                .disabled(deleting)
+                .accessibilityIdentifier("memory.delete")
             }
             .padding(Theme.Space.xl)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .themedPage()
-        .pageTitle(title ?? entry.name ?? entry.file.name)
+        .pageTitle(entry.title)
         .navigationBarTitleDisplayMode(.inline)
         .pageToolbar {
-            if onSaved != nil {
-                ToolbarItem(placement: .primaryAction) { Button("Edit [Message Menu 051836]") { editing = true } }
+            if entry.file.card?.revision != nil {
+                ToolbarItem(placement: .primaryAction) { Button("Edit [Message Menu 051836]") { editingEntry = entry }.disabled(deleting) }
             }
         }
-        .sheet(isPresented: $editing) {
-            AssistantMemoryEditor(name: entry.file.name, text: entry.file.content, space: space) { content in
-                var f = entry.file
-                f.content = content
-                f.updatedAt = .now
-                entry = AssistantMemoryEntry(f)
-                await onSaved?()
+        .accessibleConfirmationDialog("Delete This Memory?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) { Task { await delete() } }
+        } message: {
+            Text("\(health ? String(localized: "Health Chats") : "Persona") will no longer remember “\(entry.title)”.")
+        }
+        .sheet(item: $editingEntry, onDismiss: { Task { await page.load() } }) { entry in
+            if let revision = entry.file.card?.revision {
+                AssistantMemoryEditor(entry: entry, revision: revision) { edit in await page.edit(entry, edit) }
             }
         }
         #if DEBUG
-        .onAppear { if UserDefaults.standard.string(forKey: "openAssistantPage") == "memoryEdit", onSaved != nil { editing = true } }
+        .onAppear {
+            if UserDefaults.standard.string(forKey: "openAssistantPage") == "memoryEdit", entry.file.card?.revision != nil { editingEntry = entry }
+        }
         #endif
+    }
+
+    private func delete() async {
+        guard !deleting else { return }
+        deleting = true
+        if await page.delete(entry.id) { dismiss() }
+        deleting = false
     }
 }
 
 struct AssistantMemoryEditor: View {
-    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    var name: String
-    @State var text: String
-    var space: String? = nil
-    var saved: (String) async -> Void
+    let entry: AssistantMemoryEntry
+    let revision: String
+    let save: (APIClient.MemoryEdit) async -> Bool
+    @State private var title: String
+    @State private var category: String
+    @State private var text: String
     @State private var saving = false
-    /// The text as the sheet opened: Cancel asks first once it differs (Mac).
-    @State private var opened: String?
 
-    var body: some View {
-        NavigationStack {
-            TextEditor(text: $text)
-                .font(Theme.Font.body)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .scrollContentBackground(.hidden)
-                .padding(.horizontal, Theme.Space.m)
-                .background(Theme.pageBackground)
-                .navigationTitle(name)
-                .navigationBarTitleDisplayMode(.inline)
-                .sheetCancel(unsaved: opened.map { $0 != text } ?? false) { dismiss() }
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button { Task { await save() } } label: { if saving { ProgressView() } else { Text("Save") } }
-                            .disabled(saving)
-                    }
-                }
-                .onAppear { if opened == nil { opened = text } }
-        }
-        .interactiveDismissDisabled(saving)
-        #if os(macOS)
-        // A Mac sheet sizes to its content: a text editor alone came up a few lines tall.
-        .macSheet()
-        #endif
+    init(entry: AssistantMemoryEntry, revision: String, save: @escaping (APIClient.MemoryEdit) async -> Bool) {
+        self.entry = entry
+        self.revision = revision
+        self.save = save
+        _title = State(initialValue: entry.title)
+        _category = State(initialValue: entry.type ?? "")
+        _text = State(initialValue: entry.body)
     }
 
-    private func save() async {
-        guard let api = model.api else { return }
-        saving = true
-        defer { saving = false }
-        do {
-            try await api.saveMemory(name: name, content: text, space: space)
-            await saved(text)
-            Haptics.success()
-            dismiss()
-        } catch {
-            model.show(error)
+    var body: some View {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let edit = APIClient.MemoryEdit(revision: revision, title: cleanTitle == entry.title ? nil : cleanTitle,
+                                        category: category == (entry.type ?? "") ? nil : category,
+                                        body: text == entry.body ? nil : text)
+        let changed = edit.title != nil || edit.category != nil || edit.body != nil
+        let categories = AssistantMemoryEntry.categories
+        let originalCategory = entry.type ?? ""
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Title", text: $title)
+                    Picker("Category", selection: $category) {
+                        if !categories.contains(originalCategory) {
+                            Text(AssistantMemoryEntry.categoryTitle(originalCategory)).tag(originalCategory)
+                        }
+                        ForEach(categories, id: \.self) { Text(AssistantMemoryEntry.categoryTitle($0)).tag($0) }
+                    }
+                }
+                .disabled(entry.file.card?.editMetadata != true)
+                Section("Content") {
+                    TextEditor(text: $text)
+                        .font(Theme.Font.body)
+                        .scaledFrame(minHeight: Theme.Size.box120)
+                        .accessibilityLabel(Text("Content"))
+                }
+            }
+            .disabled(saving)
+            .themedPage()
+            .navigationTitle(String(localized: "Edit Memory"))
+            .navigationBarTitleDisplayMode(.inline)
+            .sheetCancel(unsaved: changed) { if !saving { dismiss() } }
+            .toolbar {
+                SheetConfirm(id: "memory-file-save", name: String(localized: "Save"), disabled: !changed || cleanTitle.isEmpty, busy: saving) {
+                    Task {
+                        guard !saving else { return }
+                        saving = true
+                        if await save(edit) { dismiss() }
+                        saving = false
+                    }
+                }
+            }
         }
+        .interactiveDismissDisabled(saving)
     }
 }
 

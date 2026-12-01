@@ -64,7 +64,7 @@ describe("the knowledge list's first paint", () => {
     expect(tablist()).not.toBeNull();
     expect(selectedTab()?.textContent).toBe("文档");
     expect(filter()).not.toBeNull();
-    expect(host.textContent).not.toContain("还没有文档");
+    expect(host.textContent).not.toContain("暂无文档");
 
     await answer(requests[0], { items: [entry], tags: ["example"] });
     expect(selectedTab()?.textContent).toBe("文档");
@@ -78,7 +78,7 @@ describe("the knowledge list's first paint", () => {
     await answer(requests[0], { items: null, tags: null });
     expect(selectedTab()?.textContent).toBe("文档");
     expect(filter()).not.toBeNull();
-    expect(host.textContent).toContain("还没有文档");
+    expect(host.textContent).toContain("暂无文档");
     expect(host.textContent).not.toContain("加载中");
   });
 
@@ -87,7 +87,7 @@ describe("the knowledge list's first paint", () => {
     lists.set(listKey("docs"), cached);
     render();
     expect(selectedTab()?.textContent).toBe("文档");
-    expect(host.textContent).toContain(items.length ? entry.name : "还没有文档");
+    expect(host.textContent).toContain(items.length ? entry.name : "暂无文档");
     expect(host.textContent).not.toContain("加载中");
     const ready = host.innerHTML;
 
@@ -104,8 +104,8 @@ describe("the knowledge list's first paint", () => {
     expect(tablist()).not.toBeNull();
     expect(host.querySelector('[role="tab"][href="/kb/people"]')).not.toBeNull();
     expect(filter()).not.toBeNull();
-    expect(host.textContent).toContain("连不上 hub");
-    expect(host.textContent).not.toContain("还没有文档");
+    expect(host.textContent).toContain("无法连接 hub");
+    expect(host.textContent).not.toContain("暂无文档");
 
     const retry = [...host.querySelectorAll("button")].find((b) => b.textContent === "重试")!;
     act(() => retry.click());
@@ -115,7 +115,7 @@ describe("the knowledge list's first paint", () => {
     await answer(requests[1], { items: [entry], tags: [] });
     expect(selectedTab()?.textContent).toBe("文档");
     expect(host.textContent).toContain(entry.name);
-    expect(host.textContent).not.toContain("连不上 hub");
+    expect(host.textContent).not.toContain("无法连接 hub");
   });
 
   it("allows search before the list arrives and resumes loading when search is cleared", async () => {
@@ -145,16 +145,21 @@ describe("the kind chips", () => {
   it("read only their kind, whichever is selected, and stay while the next kind loads", async () => {
     render("docs");
     const names = chips();
-    expect(names).toEqual(["项目", "主题", "会话", "人", "文档", "会议", "日程", "录音"]);
+    expect(names).toEqual(["项目", "主题", "会话", "人", "文档", "会议", "日程"]); // recordings are under 会议 (#8871)
     await answer(requests[0], { items: [entry, { ...entry, id: "two" }, { ...entry, id: "three" }], tags: [] });
     expect(chips()).toEqual(names);
 
-    render("recordings");
-    expect(selectedTab()?.textContent).toBe("录音");
-    expect(chips()).toEqual(names); // the row is still there while recordings load, and no chip changed
+    // Meetings read the imported meetings and the recordings (#8871), and show once both answered.
+    render("meetings");
+    expect(selectedTab()?.textContent).toBe("会议");
+    expect(chips()).toEqual(names); // the row is still there while meetings load, and no chip changed
     expect(host.textContent).toContain("加载中");
+    expect(requests.slice(1).map((r) => r.path)).toEqual(["/kb/meetings", "/kb/recordings"]);
     await answer(requests[1], { items: [], tags: [] });
+    expect(host.textContent).toContain("加载中");
+    await answer(requests[2], { items: [], tags: [] });
     expect(chips()).toEqual(names);
-    expect(host.textContent).toContain("还没有录音");
+    expect(host.textContent).toContain("暂无会议");
+    expect(host.textContent).toContain("你在手机上记录的会议与笔记");
   });
 });

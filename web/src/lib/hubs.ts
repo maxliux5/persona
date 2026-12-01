@@ -33,7 +33,7 @@ export const MAX_HUBS = 20;
 export const MAX_REMOVED = 50;
 
 // The first segments of the page's own routes (lib/router.ts) and the hub's own paths.
-const PAGE_SEGMENTS = new Set(["s", "t", "j", "a", "overview", "history", "assistant", "inbox", "messages", "routines", "kb", "machines", "terminal", "agents", "settings", "todos", "extension", "plugin", "workspace-board", "screen", "api", "admin", "assets"]);
+const PAGE_SEGMENTS = new Set(["s", "t", "j", "a", "overview", "history", "assistant", "inbox", "messages", "starred", "routines", "kb", "machines", "terminal", "agents", "settings", "todos", "extension", "plugin", "workspace-board", "screen", "api", "admin", "assets"]);
 
 /** This page's hub: its origin and the sub-path it is served under. */
 export const here = () => (typeof location === "undefined" ? "" : location.origin + BASE);
@@ -43,6 +43,8 @@ export const here = () => (typeof location === "undefined" ? "" : location.origi
 export function normalizeHubURL(input: string): { url: string } | { error: string } {
   const raw = input.trim();
   if (!raw) return { error: t("lib-hubs.url_empty") };
+  // An address has no spaces. Chrome's parser takes "not a url" as the host "not%20a%20url" (others refuse it).
+  if (/\s/.test(raw)) return { error: t("lib-hubs.url_invalid") };
   let u: URL;
   try {
     u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`);
@@ -52,7 +54,9 @@ export function normalizeHubURL(input: string): { url: string } | { error: strin
   if (u.protocol !== "http:" && u.protocol !== "https:") return { error: t("lib-hubs.url_scheme") };
   if (u.username || u.password) return { error: t("lib-hubs.url_credentials") };
   if (u.search || u.hash) return { error: t("lib-hubs.url_path") };
-  if (!u.hostname) return { error: t("lib-hubs.url_invalid") };
+  // A host is a name (letters, digits, "-", "_", dots; another script's letters come out of URL as xn--…), an IPv4
+  // address or a bracketed IPv6 one: nothing escaped (%), which Chrome lets through.
+  if (!/^(\[[0-9a-f:.]+\]|[a-z0-9_-]+(\.[a-z0-9_-]+)*\.?)$/i.test(u.hostname)) return { error: t("lib-hubs.url_invalid") };
   const path = u.pathname.replace(/\/+$/, "");
   // only plain path segments, what the hub takes as X-Forwarded-Prefix (URL has already resolved any "..")
   if (path && !/^(\/[A-Za-z0-9._~-]+)+$/.test(path)) return { error: t("lib-hubs.url_path") };
@@ -195,6 +199,19 @@ export function renameHub(url: string, label: string): SavedHub[] {
 export function removeHub(url: string): SavedHub[] {
   saveRemoved([{ url, at: Date.now() }, ...loadRemoved()]);
   return saveHubs(loadHubs().filter((h) => h.url !== url));
+}
+
+/** Undo of removeHub (#18014): the hub goes back where it was, with its label and name, and its removal marker goes
+ *  (it counts as added again now, so a marker another page already took loses to it). */
+export function restoreHub(hub: SavedHub, index: number): SavedHub[] {
+  const list = loadHubs();
+  if (list.some((h) => h.url === hub.url)) return list;
+  if (list.length >= MAX_HUBS) throw new Error(t("lib-hubs.too_many", { count: MAX_HUBS }));
+  const marker = loadRemoved().find((r) => r.url === hub.url);
+  const added = Math.max(Date.now(), (marker?.at ?? 0) + 1);
+  forget(hub.url);
+  const at = Math.max(0, Math.min(index, list.length));
+  return saveHubs([...list.slice(0, at), { ...hub, added }, ...list.slice(at)]);
 }
 
 /** Union by address: what this browser already has keeps its place and its label; new hubs go at the end. */

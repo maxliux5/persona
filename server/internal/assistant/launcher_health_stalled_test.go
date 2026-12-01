@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 func TestStalledStartKeepsTaskAndLauncherHealth(t *testing.T) {
@@ -57,11 +59,39 @@ func TestStalledStartReportsDoNotChangeExistingHealth(t *testing.T) {
 		s.StartEnded(ctx, StartEnded{MachineID: "l4", Launcher: "work", Code: proto.CodeAgentStartStalled, Error: "stalled"})
 		s.followStarts(ctx, DeviceSessions{MachineID: "l4", Sessions: []proto.Session{{SessionID: "pending", Launcher: "work", StartErrorCode: proto.CodeAgentStartStalled, StartError: "stalled"}}})
 		synctest.Wait()
-		if got := healthState(s, "l4", "work"); got != before {
+		if got := healthState(s, "l4", "work"); !reflect.DeepEqual(got, before) {
 			t.Fatalf("stalled start changed existing health: before %+v, after %+v", before, got)
 		}
 		if len(f.checked) != 0 {
 			t.Fatalf("stalled start checked: %v", f.checked)
+		}
+	})
+}
+
+func TestWorkspaceStartUnknownSaysNothingOfTheLauncher(t *testing.T) {
+	s, f := launcherHealthHubOn(t, newStorelessService)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		before := s.recordHealth(ctx, "l4", "work", healthResult{ok: true, source: healthSourceCheck})
+		err := taskworkspace.Failure("operation_unknown", "start", "op-workspace", "", "/work/project")
+		if !startResultUnknown(err) {
+			t.Fatal("an uncertain workspace operation must not authorize a blind retry")
+		}
+		s.recordStartFailure(ctx, "l4", "work", err)
+		synctest.Wait()
+		if got := healthState(s, "l4", "work"); !reflect.DeepEqual(got, before) {
+			t.Fatalf("an uncertain workspace operation changed launcher health: before %+v, after %+v", before, got)
+		}
+		if len(f.checked) != 0 {
+			t.Fatalf("an uncertain workspace operation was probed as a launcher failure: %v", f.checked)
+		}
+		if _, ok := s.launcherHealth(ctx, "box", "work"); ok {
+			t.Fatal("test setup unexpectedly created another health record")
+		}
+		s.recordStartFailure(ctx, "box", "work", err)
+		synctest.Wait()
+		if r, ok := s.launcherHealth(ctx, "box", "work"); ok {
+			t.Fatalf("an uncertain workspace operation created a failure: %+v", r)
 		}
 	})
 }
@@ -162,7 +192,7 @@ func TestStartWaitEndedSaysNothingOfTheLauncher(t *testing.T) {
 				before := s.recordHealth(ctx, "box", "work", healthResult{ok: true, source: healthSourceCheck})
 				s.recordStartFailure(ctx, "box", "work", err)
 				synctest.Wait()
-				if got := healthState(s, "box", "work"); got != before {
+				if got := healthState(s, "box", "work"); !reflect.DeepEqual(got, before) {
 					t.Fatalf("an ended wait changed the record: before %+v, after %+v", before, got)
 				}
 				if len(f.checked) != 0 {

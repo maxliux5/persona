@@ -8,6 +8,7 @@ struct LarkThreadView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.larkAccount) private var account
+    @Environment(\.messagingSource) private var messagingSource
     @Environment(\.larkManager) private var manager
     @Environment(\.larkGroup) private var group
     var root: LarkMessage
@@ -17,13 +18,15 @@ struct LarkThreadView: View {
     var focusBox = false
     var pinTarget: LarkChatPinTarget? = nil
     var pinAPI: APIClient? = nil
-    private var api: APIClient? { pinAPI ?? model.larkAPI(group: group, manager: manager, account: account) }
+    private var api: APIClient? { pinAPI ?? model.larkAPI(group: group, manager: manager, account: account, source: messagingSource) }
     /// Opened from a topic group's card: Topic Details, From <the group> (the Lark gateway's topic page).
     var chatName: String? = nil
     @State private var person: LarkPersonRef?
     /// The replies loaded so far (never the root) and where paging stands (LarkPager).
     @State private var pager = LarkPager()
     @State private var loading = true
+    /// The first follower start relies on the initial load; later starts catch up once (#10337).
+    @State private var followed = false
     @State private var loadingOlder = false
     /// Why the replies did not load: the replies' placeholder while none are shown, a line over them otherwise
     /// (LarkLoadProblem, as on the chat page).
@@ -176,7 +179,7 @@ struct LarkThreadView: View {
             .sheet(item: $person) { LarkProfileView(person: $0) }
             .modifier(LarkThreadTitle(chatName: chatName))
             .navigationBarTitleDisplayMode(.inline)
-            .pageToolbar { ToolbarItem(placement: .topBarTrailing) { Button("Done [Extension System Presentation c0b3fb]") { dismiss() } } }
+            .pageToolbar { SheetClose { dismiss() } }
             .task {
                 if focusBox {
                     // Once the sheet is up: focusing while it slides in is dropped.
@@ -190,10 +193,19 @@ struct LarkThreadView: View {
                 if canAttach, attachments.isEmpty { attachments = await LarkAttachmentFixture.loadForThread(config: api?.config) }
                 #endif
             }
-            // A reply in the thread is a change in its chat: bring the newest replies in while the sheet is open.
-            .task(id: feedID) {
+            // A reply is a change in its chat: follow only in front, and catch up once after the first start (#10337).
+            .tabActiveTask(id: feedID) {
                 guard let feedID else { return }
-                for await _ in LarkSync.shared.changes(of: LarkConversation.key(feedID, account: account)) { await refreshLatest() }
+                let changes = LarkSync.shared.changes(of: LarkConversation.key(feedID, account: account, sourceID: messagingSource))
+                if followed {
+                    await refreshLatest()
+                    guard !Task.isCancelled else { return }
+                }
+                followed = true
+                for await _ in changes {
+                    await refreshLatest()
+                    guard !Task.isCancelled else { return }
+                }
             }
         }
     }
@@ -390,7 +402,8 @@ struct LarkThreadView: View {
     }
 
     private func refreshLatest() async {
-        guard !loading, let api = api, let r = try? await api.larkThread(root.id) else { return }
+        guard !Task.isCancelled, !loading, let api = api,
+              let r = try? await api.larkThread(root.id), !Task.isCancelled else { return }
         problem = nil // it answers again (the Lark gateway signed in again, the network is back)
         let fresh = pager.refresh(with: r.replies(of: root.id))
         guard !fresh.isEmpty else { return }
@@ -404,7 +417,7 @@ private struct LarkThreadTitle: ViewModifier {
 
     func body(content: Content) -> some View {
         if let chatName {
-            content.navigationTitle("Topic Details").navigationSubtitle(String(localized: "From \(chatName)"))
+            content.navigationTitle("Topic Details").navigationSubtitleWhenSupported(String(localized: "From \(chatName)"))
         } else {
             content.navigationTitle("Topic")
         }

@@ -231,10 +231,14 @@ func freeLauncherName(base string, taken func(string) bool) (name string, n int)
 // whose address is the launcher's gateway (a provider added by hand, or a ~/.zshrc launcher, on a plugin's gateway;
 // built-in presets match only by id).
 func presetFor(presets []LauncherPreset, preset, baseURL string) (LauncherPreset, bool) {
+	return gatewayPreset(presets, "launcher", preset, baseURL)
+}
+
+func gatewayPreset(presets []LauncherPreset, kind, preset, baseURL string) (LauncherPreset, bool) {
 	var byURL *LauncherPreset
 	want := normalGateway(baseURL)
 	for i, pr := range presets {
-		if pr.Kind != "launcher" {
+		if pr.Kind != kind || kind == "api" && !messagesAPI(pr.API) {
 			continue
 		}
 		if preset != "" && pr.ID == preset {
@@ -278,15 +282,31 @@ func withPresetModels(res proto.LauncherModels, pr LauncherPreset) proto.Launche
 	return res
 }
 
-// withProviderModels adds a managed provider's own models (its `models`) to a launcher's /model list, after the
-// entries already there: Claude Code's /model shows only its tier aliases, so a gateway's other models could not be
-// picked in "New Agent" or sent with a message (launcherHasModel) though --model runs them.
+// withProviderModels appends the managed provider's extra models and fills missing effort metadata on Claude rows.
+// Claude's Default row sends no model, so its resolved ID does not count as an explicit choice.
 func withProviderModels(res proto.LauncherModels, l storedLauncher) proto.LauncherModels {
+	if len(l.Models) == 0 {
+		return res
+	}
+	claude := res.Agent == "" || res.Agent == "claude"
+	var saved map[string]proto.ProviderModel
+	if claude {
+		saved = make(map[string]proto.ProviderModel, len(l.Models))
+		res.Models = slices.Clone(res.Models)
+		for _, m := range l.Models {
+			if _, exists := saved[m.ID]; m.ID != "" && !exists {
+				saved[m.ID] = m
+			}
+		}
+	}
 	seen := map[string]bool{}
-	for _, m := range res.Models {
+	for i, m := range res.Models {
 		seen[m.ID] = true
-		if m.Resolved != "" {
+		if m.Resolved != "" && (!claude || !m.Default) {
 			seen[m.Resolved] = true
+		}
+		if claude && !m.Default && !m.Custom {
+			fillProviderModelEffort(&res.Models[i], savedModelForEffort(saved, m))
 		}
 	}
 	for _, m := range l.Models {
@@ -294,31 +314,63 @@ func withProviderModels(res proto.LauncherModels, l storedLauncher) proto.Launch
 			continue
 		}
 		seen[m.ID] = true
-		res.Models = append(res.Models, proto.AgentModel{ID: m.ID, Name: cmp.Or(m.Name, m.ID), Description: cmp.Or(l.DisplayName, l.Name),
-			Efforts: m.Efforts, DefaultEffort: m.DefaultEffort})
+		row := proto.AgentModel{ID: m.ID, Name: cmp.Or(m.Name, m.ID), Description: cmp.Or(l.DisplayName, l.Name)}
+		if !m.NoEffort {
+			row.Efforts, row.DefaultEffort = m.Efforts, m.DefaultEffort
+		}
+		res.Models = append(res.Models, row)
 	}
 	return res
 }
 
-// presetModels adds to a Claude Code /model list the models of the managed provider behind launcher name (its own
-// `models`), then those of the plugin preset behind it (managed: its preset or gateway; ~/.zshrc: the gateway the
-// node read from it).
+// Match exact declarations before looking up the base model's efforts. The suffix affects the context window, so
+// the base ID is used only for effort metadata; it still gets its own row when saved separately.
+func savedModelForEffort(saved map[string]proto.ProviderModel, row proto.AgentModel) proto.ProviderModel {
+	for _, id := range []string{row.ID, row.Resolved, strings.TrimSuffix(row.ID, "[1m]"), strings.TrimSuffix(row.Resolved, "[1m]")} {
+		if m, ok := saved[id]; ok {
+			return m
+		}
+	}
+	return proto.ProviderModel{}
+}
+
+func fillProviderModelEffort(row *proto.AgentModel, saved proto.ProviderModel) {
+	if saved.NoEffort {
+		return
+	}
+	if len(row.Efforts) == 0 {
+		row.Efforts = saved.Efforts
+	}
+	if row.DefaultEffort == "" && (len(row.Efforts) == 0 || slices.Contains(row.Efforts, saved.DefaultEffort)) {
+		row.DefaultEffort = saved.DefaultEffort
+	}
+}
+
+// presetModels adds a managed launcher's configured models. Claude Code also gets the models of the preset behind
+// the launcher (managed: its preset or gateway; ~/.zshrc: the gateway the node read from it).
 func (s *Service) presetModels(ctx context.Context, machine, name string, res proto.LauncherModels) proto.LauncherModels {
+	if proto.IsExternalLauncher(name) {
+		return res
+	}
+	l, managed := s.managedNamed(ctx, name)
+	if managed {
+		if l.Kind == "api" {
+			if messagesAPI(l.API) && (res.Agent == "" || res.Agent == "claude") {
+				return withProviderModels(res, l)
+			}
+			return res
+		}
+		res = withProviderModels(res, l)
+	}
 	if res.Agent != "" && res.Agent != "claude" {
 		return res
 	}
 	presets := s.launcherPresets(ctx)
-	for _, l := range s.storedLaunchers(ctx) {
-		if l.Name == name {
-			if l.Kind == "api" {
-				return res
-			}
-			res = withProviderModels(res, l)
-			if pr, ok := presetFor(presets, l.Preset, l.BaseURL); ok {
-				return withPresetModels(res, pr)
-			}
-			return res
+	if managed {
+		if pr, ok := presetFor(presets, l.Preset, l.BaseURL); ok {
+			return withPresetModels(res, pr)
 		}
+		return res
 	}
 	if len(presets) == 0 {
 		return res
@@ -331,23 +383,71 @@ func (s *Service) presetModels(ctx context.Context, machine, name string, res pr
 	return res
 }
 
+// A legacy session's reply may also be a usable ID in its own right. Consult these declarations only
+// after the node returned one possible reverse mapping. The picker's merged rows hide this distinction.
+func (s *Service) declaredSpawnModel(ctx context.Context, machine string, parent proto.Session) bool {
+	name, model := parent.Launcher, parent.Model
+	if proto.IsExternalLauncher(name) || parent.SourceKind == proto.SourceRuntime || proto.RuntimeEngine(parent.Host) {
+		return false // a runtime's rows belong to its provider, even when a shell launcher shares its name
+	}
+	if parent.Host == "" {
+		if d, ok := s.device(ctx, machine); ok && proto.RuntimeEngine(d.Engine) {
+			return false // the node used its default host for this catalog
+		}
+	}
+	if s.isCustomModel(ctx, machine, name, model) {
+		return true // this exact pick already ran on this machine and launcher
+	}
+	kind, preset, gateway := "launcher", "", ""
+	ctx = withSettingsMemo(ctx)
+	if l, ok := s.managedNamed(ctx, name); ok && (l.Kind != "api" || messagesAPI(l.API)) && s.launcherScopeErr(ctx, machine, name) == nil {
+		if providerOffers(l, model) {
+			return true
+		}
+		if l.Kind == "api" {
+			kind = "api"
+		} else if l.AgentType() != "claude" {
+			return false
+		}
+		preset, gateway = l.Preset, l.BaseURL
+	} else {
+		// A shell's gateway address is part of its last launcher listing. Never refresh the fleet to infer a model.
+		seen, _ := s.zshrcLaunchersLastSeen(ctx)
+		l, ok := launcherInSnapshot(seen, machine, name)
+		if !ok || l.Source != "" && !machineSource(l.Source) {
+			return false
+		}
+		if l.Model == model {
+			return true
+		}
+		if l.Agent != "" && l.Agent != "claude" {
+			return false
+		}
+		gateway = l.BaseURL
+	}
+	if preset == "" && gateway == "" {
+		return false
+	}
+	pr, ok := gatewayPreset(s.launcherPresets(ctx), kind, preset, gateway)
+	if !ok {
+		return false
+	}
+	if pr.Model == model || pr.SmallModel == model {
+		return true
+	}
+	for _, m := range pr.Models {
+		if m.ID == model {
+			return true
+		}
+	}
+	return false
+}
+
 // knownZshrcLauncher is machine's ~/.zshrc launcher name as the hub last saw it, so the picker does not wait on a
 // second node call; only a launcher never seen is asked for now.
 func (s *Service) knownZshrcLauncher(ctx context.Context, machine, name string) (proto.Launcher, bool) {
-	find := func(list []proto.Launcher) (proto.Launcher, bool) {
-		for _, l := range list {
-			if l.Name == name {
-				return l, true
-			}
-		}
-		return proto.Launcher{}, false
-	}
-	for _, m := range s.zshrcLaunchers(ctx, false) {
-		if m.MachineID == machine {
-			if l, ok := find(m.Launchers); ok {
-				return l, true
-			}
-		}
+	if l, ok := launcherInSnapshot(s.zshrcLaunchers(ctx, false), machine, name); ok {
+		return l, true
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -355,5 +455,23 @@ func (s *Service) knownZshrcLauncher(ctx context.Context, machine, name string) 
 	if err != nil {
 		return proto.Launcher{}, false
 	}
-	return find(list)
+	return launcherNamed(list, name)
+}
+
+func launcherInSnapshot(seen []zshrcLaunchers, machine, name string) (proto.Launcher, bool) {
+	for _, m := range seen {
+		if m.MachineID == machine {
+			return launcherNamed(m.Launchers, name)
+		}
+	}
+	return proto.Launcher{}, false
+}
+
+func launcherNamed(list []proto.Launcher, name string) (proto.Launcher, bool) {
+	for _, l := range list {
+		if l.Name == name {
+			return l, true
+		}
+	}
+	return proto.Launcher{}, false
 }

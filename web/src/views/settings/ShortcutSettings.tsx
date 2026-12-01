@@ -4,7 +4,6 @@
 // this browser (lib/shortcuts.ts). docs/web/web.md "Keyboard shortcuts".
 import { useEffect, useState } from "react";
 import {
-  checkBinding,
   chordParts,
   clearBinding,
   conflictOf,
@@ -13,22 +12,19 @@ import {
   getConfigured,
   holdShortcuts,
   isDefault,
-  LOCAL_SHORTCUTS,
   modName,
   replaceBinding,
   resetAllBindings,
   resetBinding,
-  SCOPE_LABEL,
-  SHORTCUTS,
   setBinding,
   setShortcutEnabled,
   setShortcutsOn,
-  shortcutDef,
   useBindings,
   useShortcutPrefs,
   type ShortcutDef,
   type ShortcutScope,
 } from "../../lib/shortcuts";
+import { checkBinding, LOCAL_SHORTCUTS, SCOPE_LABEL, SHORTCUTS, shortcutDef } from "../../lib/shortcut-catalog";
 import { t } from "../../i18n";
 import { Button, cx, IconButton, Kbd } from "../../ui/atoms";
 import { Group, Row, RowConfirm, Switch } from "./SettingsParts";
@@ -112,7 +108,7 @@ export function ShortcutSettings() {
         }
         footer={prefs.off ? t("settings-shortcutsettings.all_off_footer") : undefined}
       >
-        <Row label={t("settings-shortcutsettings.enable_all")} hint={t("settings-shortcutsettings.enable_all_hint")}>
+        <Row label={t("settings-shortcutsettings.enable_all")} hint={t("settings-shortcutsettings.enable_all_hint")} anchor="shortcuts-all">
           <Switch on={!prefs.off} onChange={setShortcutsOn} label={t("settings-shortcutsettings.enable_all")} />
         </Row>
       </Group>
@@ -148,7 +144,7 @@ export function ShortcutSettings() {
               t("settings-shortcutsettings.row_off")
             ) : undefined;
             return (
-              <Row key={s.id} label={<span className={cx((!on || prefs.off) && "text-ink-3")}>{s.label}</span>} hint={hint}>
+              <Row key={s.id} anchor={`shortcut-${s.id}`} label={<span className={cx((!on || prefs.off) && "text-ink-3")}>{s.label}</span>} hint={hint}>
                 <RowConfirm
                   open={Boolean(asking)}
                   confirm={t("settings-shortcutsettings.replace")}
@@ -203,7 +199,7 @@ export function ShortcutSettings() {
       ))}
       <Group title={t("settings-shortcutsettings.terminal_title")} anchor="shortcuts-terminal" footer={t("settings-shortcutsettings.terminal_footer")}>
         {LOCAL_SHORTCUTS.map((s) => (
-          <Row key={s.id} label={s.label} hint={platform === "other" ? s.note : undefined}>
+          <Row key={s.id} anchor={`shortcut-${s.id}`} label={s.label} hint={platform === "other" ? s.note : undefined}>
             <span className="flex items-center gap-1 px-1.5">
               {chordParts(s.chord[platform], platform).map((k, i) => (
                 <Kbd key={i}>{k}</Kbd>

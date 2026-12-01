@@ -136,7 +136,7 @@ func dispatchProfilePlan(t *testing.T, s *Service, st *profileTaskStore, task Pl
 }
 
 func profilePlanTask() PlanTask {
-	return PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and verify the change", Machine: "box", Cwd: "/code/app", Tier: "standard", Permission: "bypassPermissions"}
+	return PlanTask{Title: "Fix the login crash", Prompt: "Fix the login crash and verify the change", Role: "worker", Machine: "box", Cwd: "/code/app", Tier: "standard", Permission: "bypassPermissions"}
 }
 
 func profileNodeStarts(f *fakeHub) []DeviceCall {
@@ -283,7 +283,8 @@ func TestModelProfileMCPDispatch(t *testing.T) {
 	}
 	var p ModelProfileView
 	requireProfileMCP(t, s, "model_profile_get", map[string]any{"id": "economy"}, &p)
-	if p.ID != "economy" || p.Active || p.Tiers["standard"].Model != "test-economy" {
+	// The seeded strength name reads back under its kind-of-work name, the old one kept as an alias (#14700).
+	if p.ID != "economy" || p.Active || p.Tiers["dev"].Model != "test-economy" || !slices.Equal(p.Tiers["dev"].Aliases, []string{"standard"}) {
 		t.Fatalf("get: %+v", p)
 	}
 	requireProfileStoreUnchanged(t, st.memStore, before, puts)
@@ -336,7 +337,8 @@ func TestModelProfileMCPSharedRestrictions(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, puts := profileStoreSnapshot(st.memStore)
-	tools := []string{"model_profiles_list", "model_profile_get", "model_profile_switch", "model_profile_rollback"}
+	tools := []string{"model_profiles_list", "model_profile_get", "model_profile_switch", "model_profile_rollback",
+		"model_profile_capture", "model_profile_deactivate", "model_profile_clear"}
 	for _, tt := range []struct {
 		name, session    string
 		assistant, guest bool
@@ -417,6 +419,49 @@ func TestStartTierOverrideAndUnknown(t *testing.T) {
 	}
 }
 
+// A tier's concrete model is explicit for the start, so a managed gateway node does not swap a Claude ID the tier
+// names for its non-Claude dispatch fallback (deepseek-chat).
+func TestStartTierModelIsExplicit(t *testing.T) {
+	s, _, st := modelService(t)
+	ctx := context.Background()
+	ps := modelProfiles{Revision: 1, Profiles: []ModelProfile{{ID: "economy", Name: "Economy", Tiers: map[string]ModelTier{
+		"dev":    {Launcher: "claude", Model: "claude-opus-5-5"},
+		"plain":  {Launcher: "claude"},
+		"native": {Launcher: "codex", Model: "test-standard"},
+	}}}}
+	if err := st.PutSetting(ctx, modelProfilesKey, ps); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: "economy"}); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name     string
+		params   map[string]any
+		explicit string
+	}{
+		{"tier model", map[string]any{"tier": "dev"}, "claude-opus-5-5"},
+		{"other tier model", map[string]any{"tier": "native"}, "test-standard"},
+		{"tier without model", map[string]any{"tier": "plain"}, ""},
+		{"caller model kept", map[string]any{"tier": "dev", "model": "claude-haiku-5-5", "explicit_model": "claude-haiku-5-5"}, "claude-haiku-5-5"},
+		{"other launcher", map[string]any{"tier": "dev", "launcher": "other"}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := s.applyStartTier(ctx, tt.params); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := tt.params["explicit_model"].(string)
+			if got != tt.explicit {
+				t.Fatalf("explicit_model=%q want %q (params %v)", got, tt.explicit, tt.params)
+			}
+			if model, _ := tt.params["model"].(string); tt.explicit != "" && model != tt.explicit {
+				t.Fatalf("model=%q, explicit_model=%q: node would drop the tier's Claude ID", model, tt.explicit)
+			}
+		})
+	}
+}
+
 func TestProfileSnapshotFreshOutsideCache(t *testing.T) {
 	s, _, st := modelService(t)
 	ctx := context.Background()
@@ -430,7 +475,7 @@ func TestProfileSnapshotFreshOutsideCache(t *testing.T) {
 		if err := st.PutSetting(ctx, modelProfileStateKey, modelProfileState{Active: id}); err != nil {
 			t.Fatal(err)
 		}
-		got := s.contextSnapshot(ctx)
+		got := s.contextSnapshot(ctx, "", false, nil)
 		if !strings.Contains(got, "- 模型档位：") {
 			t.Fatal("profile line missing")
 		}

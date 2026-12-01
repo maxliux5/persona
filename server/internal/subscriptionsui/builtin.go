@@ -141,7 +141,7 @@ func (p *pages) duplicates(id string, subs []subscriptions.Subscription) []subsc
 // trouble says what keeps a built-in source from reading: "" when nothing does. Off is not trouble.
 func (p *pages) builtinTrouble(b Builtin) string {
 	switch b.Status {
-	case "ok", "rate_limited", "disabled":
+	case "ok", "starting", "rate_limited", "disabled":
 	case "not_signed_in", "not_configured":
 		return p.t("builtin.signed_out")
 	case "no_permission":
@@ -227,6 +227,8 @@ func (p *pages) builtinRow(b Builtin, subs []subscriptions.Subscription) wire.Co
 	switch {
 	case p.builtinTrouble(b) != "":
 		r.Badge = p.builtinBadge(b)
+	case b.Status == "starting":
+		r.Badge = badge(p.t("builtin.status.starting"), "neutral")
 	case len(p.duplicates(b.ID, subs)) > 0:
 		r.Badge = badge(p.t("badge.maybe_duplicate"), "caution")
 	}
@@ -397,6 +399,9 @@ func (p *pages) builtinConfirm(dest string, b Builtin) string {
 // builtinStatus is how a built-in source is doing: its connection, its latest read, and each account's.
 func (p *pages) builtinStatus(b Builtin) wire.Section {
 	sec := wire.Section{Key: "status", Title: p.t("source.status"), Footer: p.t("builtin.status_footer")}
+	if b.Via != nil && b.Via.On {
+		sec.Footer = "" // its reads are its subscription's runs, which a restart keeps (#11762)
+	}
 	conn := row("st.conn", p.t("builtin.connection"))
 	conn.Value = p.t("builtin.status." + statusKey(b.Status))
 	sec.Items = append(sec.Items, conn)
@@ -426,7 +431,7 @@ func (p *pages) builtinStatus(b Builtin) wire.Section {
 
 func statusKey(s string) string {
 	switch s {
-	case "ok", "disabled", "not_signed_in", "not_configured", "no_permission", "rate_limited":
+	case "ok", "starting", "disabled", "not_signed_in", "not_configured", "no_permission", "rate_limited":
 		return s
 	}
 	return "error"
@@ -543,7 +548,7 @@ func (p *pages) builtinRulesPage() wire.View {
 // builtinBadge names what keeps a built-in source from reading, for its row: its connection, else a failed read.
 func (p *pages) builtinBadge(b Builtin) *wire.Badge {
 	switch b.Status {
-	case "ok", "rate_limited", "disabled":
+	case "ok", "starting", "rate_limited", "disabled":
 		return badge(p.t("badge.read_failed"), "caution")
 	}
 	return badge(p.t("builtin.status."+statusKey(b.Status)), "caution")

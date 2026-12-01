@@ -1,6 +1,9 @@
 package persona.core.hub
 
 import persona.core.contracts.api.AssistantConfigUpdate
+import persona.core.contracts.api.AutoSupervisionMode
+import persona.core.contracts.api.OrchestrationPolicy
+import persona.core.contracts.api.StandingMemoryBytes
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -60,6 +63,20 @@ class AssistantConfigTest {
         }
     }
 
+    @Test fun conversationOrderWritesSavedIdsAndAnExplicitReset() = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient())
+            server.enqueue(MockResponse().setBody("""{"conversation_order":["b","unknown","a"]}"""))
+            val saved = api.updateConfig(AssistantConfigUpdate(conversationOrder = listOf("b", "unknown", "a")))
+            assertEquals("""{"conversation_order":["b","unknown","a"]}""", server.takeRequest().body.readUtf8())
+            assertEquals(listOf("b", "unknown", "a"), saved.conversationOrder)
+            server.enqueue(MockResponse().setBody("{}"))
+            val reset = api.updateConfig(AssistantConfigUpdate(conversationOrder = emptyList()))
+            assertEquals("""{"conversation_order":[]}""", server.takeRequest().body.readUtf8())
+            assertNull(reset.conversationOrder)
+        }
+    }
+
     @Test fun permissionDefaultsNameBothOwnersAndSendOnlyTheNewField() = runBlocking {
         MockWebServer().use { server ->
             val source = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient())
@@ -111,7 +128,7 @@ class AssistantConfigTest {
             server.enqueue(MockResponse().setBody("""{"agent":"claude","models":[
                 {"id":"opus","name":"Opus"},{"id":"default","default":true}]}"""))
             val models = api.launcherModels("laptop", "runtime")
-            assertEquals("/api/v1/machines/laptop/launchers/runtime/models", server.takeRequest().path)
+            assertEquals("/api/v1/machines/laptop/launchers/runtime/models?purpose=assistant", server.takeRequest().path)
             assertEquals(listOf("opus", "default"), models?.models?.map { it.id })
             assertEquals(true, models?.models?.last()?.isDefault)
         }
@@ -132,6 +149,130 @@ class AssistantConfigTest {
             val failure = runCatching { api.launchers("laptop") }.exceptionOrNull()
             assertTrue(failure is HubFailure)
             assertEquals(503, (failure as HubFailure).status)
+        }
+    }
+
+    @Test fun autoSupervisionModeAndLegacySwitchRoundTripOverHttp(): Unit = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()).forManager("assistant")
+
+            server.enqueue(MockResponse().setBody(
+                """{"manager":"assistant","auto_supervision_mode":"all","auto_supervision_messages":true}""",
+            ))
+            val initial = api.config()
+            assertEquals(AutoSupervisionMode.All, initial.effectiveSupervisionMode)
+            assertTrue(initial.supportsSupervisionOutcomes)
+            server.takeRequest()
+
+            server.enqueue(MockResponse().setBody(
+                """{"manager":"assistant","auto_supervision_mode":"outcomes","auto_supervision_messages":true}""",
+            ))
+            val updated = api.updateConfig(AssistantConfigUpdate(autoSupervisionMode = AutoSupervisionMode.Outcomes))
+            val req = server.takeRequest()
+            assertEquals("PUT", req.method)
+            assertEquals("assistant", req.getHeader(ManagerHeader))
+            assertEquals("""{"auto_supervision_mode":"outcomes"}""", req.body.readUtf8())
+            assertEquals(AutoSupervisionMode.Outcomes, updated.effectiveSupervisionMode)
+
+            // Legacy hub: reports only boolean switch and accepts only boolean switch.
+            server.enqueue(MockResponse().setBody("""{"auto_supervision_messages":true}"""))
+            val legacy = api.config()
+            assertEquals(AutoSupervisionMode.All, legacy.effectiveSupervisionMode)
+            assertFalse(legacy.supportsSupervisionOutcomes)
+            server.takeRequest()
+
+            server.enqueue(MockResponse().setBody("""{"auto_supervision_messages":false}"""))
+            val legacyOff = api.updateConfig(AssistantConfigUpdate(autoSupervisionMessages = false))
+            val legacyReq = server.takeRequest()
+            assertEquals("""{"auto_supervision_messages":false}""", legacyReq.body.readUtf8())
+            assertEquals(AutoSupervisionMode.Off, legacyOff.effectiveSupervisionMode)
+
+            // Older hub omitting both fields.
+            server.enqueue(MockResponse().setBody("""{"machine_id":"laptop"}"""))
+            val absent = api.config()
+            assertNull(absent.effectiveSupervisionMode)
+            server.takeRequest()
+            Unit
+        }
+    }
+
+    @Test fun standingMemoryBytesRoundTripsInBytesWithScopedManager(): Unit = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()).forManager("work")
+
+            server.enqueue(MockResponse().setBody(
+                """{"manager":"work","memory_extension_standing_bytes":4096}""",
+            ))
+            val initial = api.config()
+            assertEquals(StandingMemoryBytes.Kb4, initial.memoryExtensionStandingBytes)
+            assertEquals("work", server.takeRequest().getHeader(ManagerHeader))
+
+            server.enqueue(MockResponse().setBody(
+                """{"manager":"work","memory_extension_standing_bytes":16384}""",
+            ))
+            val saved = api.updateConfig(AssistantConfigUpdate(memoryExtensionStandingBytes = StandingMemoryBytes.Kb16))
+            val req = server.takeRequest()
+            assertEquals("PUT", req.method)
+            assertEquals("work", req.getHeader(ManagerHeader))
+            assertEquals("work", req.requestUrl?.queryParameter(ManagerQuery))
+            assertEquals("""{"memory_extension_standing_bytes":16384}""", req.body.readUtf8())
+            assertEquals(StandingMemoryBytes.Kb16, saved.memoryExtensionStandingBytes)
+
+            server.enqueue(MockResponse().setBody("""{"manager":"work"}"""))
+            assertNull(api.config().memoryExtensionStandingBytes)
+            server.takeRequest()
+            Unit
+        }
+    }
+
+    @Test fun memoryDreamingRoundTripsWithScopedManager(): Unit = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()).forManager("work")
+
+            server.enqueue(MockResponse().setBody("""{"manager":"work","memory_dreaming":false}"""))
+            val initial = api.config()
+            assertEquals(false, initial.memoryDreaming)
+            assertEquals("work", server.takeRequest().getHeader(ManagerHeader))
+
+            server.enqueue(MockResponse().setBody("""{"manager":"work","memory_dreaming":true}"""))
+            val saved = api.updateConfig(AssistantConfigUpdate(memoryDreaming = true))
+            val req = server.takeRequest()
+            assertEquals("PUT", req.method)
+            assertEquals("work", req.getHeader(ManagerHeader))
+            assertEquals("work", req.requestUrl?.queryParameter(ManagerQuery))
+            assertEquals("""{"memory_dreaming":true}""", req.body.readUtf8())
+            assertEquals(true, saved.memoryDreaming)
+
+            server.enqueue(MockResponse().setBody("""{"manager":"work"}"""))
+            assertNull(api.config().memoryDreaming)
+            server.takeRequest()
+            Unit
+        }
+    }
+
+    @Test fun orchestrationPolicyRoundTripsWithScopedManager(): Unit = runBlocking {
+        MockWebServer().use { server ->
+            val api = HttpAssistantManagement(server.url("/").toString(), "test-token", OkHttpClient()).forManager("work")
+            server.enqueue(MockResponse().setBody("""{"manager":"work","orchestration_policy":"guided"}"""))
+            val initial = api.config()
+            assertEquals(OrchestrationPolicy.Guided, initial.effectiveOrchestrationPolicy)
+            val getReq = server.takeRequest()
+            assertEquals("work", getReq.getHeader(ManagerHeader))
+            assertEquals("work", getReq.requestUrl?.queryParameter(ManagerQuery))
+
+            server.enqueue(MockResponse().setBody("""{"manager":"work","orchestration_policy":"model_led"}"""))
+            val saved = api.updateConfig(AssistantConfigUpdate(orchestrationPolicy = OrchestrationPolicy.ModelLed))
+            val req = server.takeRequest()
+            assertEquals("PUT", req.method)
+            assertEquals("work", req.getHeader(ManagerHeader))
+            assertEquals("work", req.requestUrl?.queryParameter(ManagerQuery))
+            assertEquals("""{"orchestration_policy":"model_led"}""", req.body.readUtf8())
+            assertEquals(OrchestrationPolicy.ModelLed, saved.effectiveOrchestrationPolicy)
+
+            server.enqueue(MockResponse().setBody("""{"manager":"work"}"""))
+            assertNull(api.config().effectiveOrchestrationPolicy)
+            server.takeRequest()
+            Unit
         }
     }
 }
