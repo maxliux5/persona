@@ -808,7 +808,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
           <div
             role="status"
             data-readonly-view-banner
-            className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-inset px-3 py-1.5 text-[12px] text-ink-2"
+            className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-inset px-3 py-1.5 text-xs text-ink-2"
           >
             <span className="min-w-0 truncate">
               {readOnlyExpiresAt
