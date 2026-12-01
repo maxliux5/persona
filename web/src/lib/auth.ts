@@ -1,6 +1,8 @@
 import { storedCredentials } from "./compatibility";
-import { api, ApiError, setPairedToken } from "./api";
+import { api, ApiError, isViewLinkToken, setPairedToken, setTemporaryViewToken } from "./api";
 import { formatDate, t } from "../i18n";
+
+export { isViewLinkToken };
 
 function browserName() {
   const ua = navigator.userAgent;
@@ -88,6 +90,15 @@ export async function pair(input: string): Promise<void> {
   }
   if (tokenId === undefined) setPairedToken(use);
   else setPairedToken(use, tokenId);
+}
+
+/** Validate a short-lived read-only view link token (`jv_...`) and keep it only for the current tab session without
+ *  exchanging for a permanent device credential or writing to localStorage. */
+export async function enterTemporaryView(input: string): Promise<void> {
+  const t = pairToken(input);
+  if (!isViewLinkToken(t)) throw new ApiError(401, "invalid token", { code: "invalid_token" });
+  await api("/machines", { token: t });
+  setTemporaryViewToken(t);
 }
 
 // takeToken finds a token in a link (`?token=…`, or `#token=…`, which never reaches the server) and returns it with

@@ -194,9 +194,10 @@ type Hub struct {
 
 	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
-	secret       secretState  // secretkey.go
-	devtok       devTokens    // device token lookups (devicetokens.go)
-	readonlyMu   sync.Mutex   // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	secret       secretState   // secretkey.go
+	devtok       devTokens     // device token lookups (devicetokens.go)
+	readonlyMu   sync.Mutex    // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks    viewLinkStore // short-lived read-only view link tokens (view_links.go)
 	shareIngress shareIngress // anonymous admission limits; no sharing business state
 	public       publicState  // TLS identity, listener and advertised addresses (public.go)
 	sends        sendLog      // messages being / just sent, by client_msg_id (send.go)
