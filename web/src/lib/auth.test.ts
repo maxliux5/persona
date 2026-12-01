@@ -16,9 +16,11 @@ vi.mock("./api", () => ({
     if (init?.token !== calls.good) throw new Error("invalid token");
     return path === "/auth/tokens" ? { token: "jd_browser", id: "dev1" } : { machines: [] };
   }),
+  clearTemporaryViewToken: vi.fn(),
   isViewLinkToken: (tok: string) => tok.trim().startsWith("jv_"),
   setPairedToken: vi.fn(),
   setTemporaryViewToken: vi.fn(),
+  setToken: vi.fn(),
 }));
 
 import { setPairedToken, setTemporaryViewToken } from "./api";

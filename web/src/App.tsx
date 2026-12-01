@@ -2,9 +2,8 @@
 // module's code and strings load when its page first opens.
 import "./modules";
 import { Suspense, useCallback, useEffect, useId, useRef, useState } from "react";
-import { api, ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthorized, isTemporaryViewSession, setToken } from "./lib/api";
-import { enterTemporaryView, isViewLinkToken, pair, takeToken } from "./lib/auth";
-import { storedCredentials } from "./lib/compatibility";
+import { ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthorized, isTemporaryViewSession, setToken } from "./lib/api";
+import { isViewLinkToken, openLinkedToken, takeToken } from "./lib/auth";
 import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
 import { PageBoundary } from "./views/PageBoundary";
@@ -203,12 +202,7 @@ export function App() {
     if (!linked?.token) return;
     let live = true;
     const viewLink = isViewLinkToken(linked.token);
-    // Already signed in here with a persistent credential: keep this browser's token instead of minting another one
-    // or downgrading to a temporary read-only view link.
-    const persistent = storedCredentials().token;
-    const signedIn = persistent ? api("/machines", { token: persistent }).then(() => true, () => false) : Promise.resolve(false);
-    signedIn
-      .then((ok) => (ok ? undefined : viewLink ? enterTemporaryView(linked.token) : pair(linked.token)))
+    openLinkedToken(linked.token)
       .then(() => live && setAuthed(true))
       .catch((err) => {
         if (!live) return;
