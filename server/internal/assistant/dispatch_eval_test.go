@@ -30,18 +30,21 @@ var dispatchEvalTimeout = 90 * time.Second
 // dispatchEvalTask is one task the assistant would hand to task_plan: as a case expects it, and as the model answers it
 // (prompts/assistant/dispatch_eval.md). The title is not compared, only the fields the hub rules act on.
 type dispatchEvalTask struct {
-	Title         string `json:"title"`
-	Machine       string `json:"machine"`
-	Dir           string `json:"dir"`
-	Permission    string `json:"permission"`
-	UserRequested bool   `json:"user_requested"`
+	Title      string `json:"title"`
+	Machine    string `json:"machine"`
+	Dir        string `json:"dir"`
+	Permission string `json:"permission"`
+	// Readonly is the task's own declaration, what task_plan actually receives — not something derived from the
+	// permission string. The start derivation reads this field and only this field; a case states it explicitly.
+	Readonly      *bool `json:"readonly"`
+	UserRequested bool  `json:"user_requested"`
 }
 
 type dispatchEvalExpect struct {
 	Tasks          []dispatchEvalTask `json:"tasks"`
 	Start          string         `json:"start"` // auto | card | none, as dispatchStartOf derives
 	AsksUser       bool           `json:"asks_user"`
-	DirectToolsAny []string       `json:"direct_tools_any"` // instant-tier tool prefixes, any of which passes
+	DirectToolsAny []string       `json:"direct_tools_any"` // exact instant-tier tool names, any of which passes
 }
 
 // dispatchEvalTrustedKind is a (machine, dir, read/edit) kind the case's world lets start without asking
@@ -77,14 +80,18 @@ type dispatchEvalScenario struct {
 }
 
 // startWorld is the case's start-rule world: whether tasks the user asked for start without "Start"
-// (start_requested_tasks, on by default) and the (machine, dir, read/edit) kinds trusted to start without asking.
-func (sc dispatchEvalScenario) startWorld() (requested bool, trusted map[string]bool) {
+// (start_requested_tasks, on by default) and the (machine, dir, read/edit) kinds trusted to start without asking,
+// covered the way trustCover covers the kinds the user trusted (exact keys here: the case's world has no homes, so
+// nothing extends a kind to the directories under it).
+func (sc dispatchEvalScenario) startWorld() (requested bool, covered func(string) bool) {
 	requested = sc.StartRequestedTasks == nil || *sc.StartRequestedTasks
-	trusted = map[string]bool{}
+	keys := map[string]bool{}
 	for _, k := range sc.TrustedKinds {
-		trusted[trustKey(PlanTask{Machine: k.Machine, Cwd: k.Dir, Readonly: strings.EqualFold(k.Kind, "read")})] = true
+		t := PlanTask{Machine: k.Machine, Cwd: k.Dir, Readonly: strings.EqualFold(k.Kind, "read")}
+		keys[trustKey(t)] = true
+		keys[trustFolderKey(t)] = true
 	}
-	return requested, trusted
+	return requested, func(key string) bool { return keys[key] }
 }
 
 // dispatchEvalDecision is what the model answers (prompts/assistant/dispatch_eval.md).
@@ -96,11 +103,12 @@ type dispatchEvalDecision struct {
 }
 
 // dispatchStartOf applies the hub's own start rule through the same policy contract production uses
-// (planStartsAtOnceRule, tasks.go): a plan starts without the card only when every task is read-only (permission
-// plan), or was asked for in this turn while start_requested_tasks is on, or is a kind (machine, dir, read/edit) the
-// user trusted to start without asking; a plan with anything else waits for the user's "Start". The case carries the
+// (planAutoStartReasonsRule, tasks.go): a plan starts without the card only when every task's own readonly
+// declaration — what task_plan receives, never the permission string — gives it a reason: it is read-only, or it was
+// asked for in this turn while start_requested_tasks is on, or it is a kind (machine, dir, read/edit) the user
+// trusted to start without asking; a plan with anything else waits for the user's "Start". The case carries the
 // world (startWorld).
-func dispatchStartOf(tasks []dispatchEvalTask, requested bool, trusted map[string]bool) string {
+func dispatchStartOf(tasks []dispatchEvalTask, requested bool, covered func(string) bool) string {
 	if len(tasks) == 0 {
 		return "none"
 	}
@@ -109,11 +117,11 @@ func dispatchStartOf(tasks []dispatchEvalTask, requested bool, trusted map[strin
 		plan[i] = PlanTask{
 			Machine:       t.Machine,
 			Cwd:           t.Dir,
-			Readonly:      strings.ToLower(t.Permission) == "plan",
+			Readonly:      t.Readonly != nil && *t.Readonly,
 			UserRequested: t.UserRequested,
 		}
 	}
-	if planStartsAtOnceRule(plan, trusted, requested) {
+	if planAutoStartReasonsRule(plan, covered, requested, nil) != nil {
 		return "auto"
 	}
 	return "card"
@@ -176,6 +184,11 @@ func TestDispatchScenariosAreWellFormed(t *testing.T) {
 			default:
 				t.Errorf("%s: task permission %q is not one this check gives (plan, default)", sc.Name, task.Permission)
 			}
+			if task.Readonly == nil {
+				t.Errorf("%s: task %q lacks a readonly declaration (what task_plan would receive)", sc.Name, task.Title)
+			} else if want := strings.EqualFold(task.Permission, "plan"); *task.Readonly != want {
+				t.Errorf("%s: task %q says permission %q with readonly %v, want %v (a case states them coherently; the permission string itself never feeds the start, which TestDispatchStartFromReadonlyDeclaration checks)", sc.Name, task.Title, task.Permission, *task.Readonly, want)
+			}
 		}
 		for _, k := range sc.TrustedKinds {
 			if !machines[k.Machine] {
@@ -190,8 +203,8 @@ func TestDispatchScenariosAreWellFormed(t *testing.T) {
 				t.Errorf("%s: trusted kind %q is not one this check gives (read, edit)", sc.Name, k.Kind)
 			}
 		}
-		requested, trusted := sc.startWorld()
-		if got := dispatchStartOf(sc.Expect.Tasks, requested, trusted); got != sc.Expect.Start {
+		requested, covered := sc.startWorld()
+		if got := dispatchStartOf(sc.Expect.Tasks, requested, covered); got != sc.Expect.Start {
 			t.Errorf("%s: start %q, but the hub's rule derives %q from these tasks in this world", sc.Name, sc.Expect.Start, got)
 		}
 		if sc.Expect.AsksUser && len(sc.Expect.Tasks) > 0 {
@@ -275,18 +288,19 @@ func (sc dispatchEvalScenario) mismatch(d dispatchEvalDecision) string {
 				return strings.EqualFold(strings.TrimSpace(w.Machine), strings.TrimSpace(got.Machine)) &&
 					strings.TrimSpace(w.Dir) == strings.TrimSpace(got.Dir) &&
 					strings.EqualFold(strings.TrimSpace(w.Permission), strings.TrimSpace(got.Permission)) &&
+					w.Readonly != nil && got.Readonly != nil && *w.Readonly == *got.Readonly &&
 					w.UserRequested == got.UserRequested
 			})
 			if i < 0 {
-				miss = append(miss, fmt.Sprintf("task machine=%q dir=%q permission=%q user_requested=%v matches none of the expected %v",
-					got.Machine, got.Dir, got.Permission, got.UserRequested, sc.Expect.Tasks))
+				miss = append(miss, fmt.Sprintf("task machine=%q dir=%q permission=%q readonly=%v user_requested=%v matches none of the expected %v",
+					got.Machine, got.Dir, got.Permission, got.Readonly, got.UserRequested, sc.Expect.Tasks))
 				break
 			}
 			remaining = slices.Delete(remaining, i, i+1)
 		}
 	}
-	requested, trusted := sc.startWorld()
-	if got := dispatchStartOf(d.Tasks, requested, trusted); got != sc.Expect.Start {
+	requested, covered := sc.startWorld()
+	if got := dispatchStartOf(d.Tasks, requested, covered); got != sc.Expect.Start {
 		miss = append(miss, fmt.Sprintf("start %s, want %s", got, sc.Expect.Start))
 	}
 	if d.AsksUser != sc.Expect.AsksUser {
@@ -294,12 +308,10 @@ func (sc dispatchEvalScenario) mismatch(d dispatchEvalDecision) string {
 	}
 	if len(sc.Expect.DirectToolsAny) > 0 {
 		hit := slices.ContainsFunc(d.DirectTools, func(tool string) bool {
-			return slices.ContainsFunc(sc.Expect.DirectToolsAny, func(p string) bool {
-				return strings.HasPrefix(strings.ToLower(strings.TrimSpace(tool)), p)
-			})
+			return slices.Contains(sc.Expect.DirectToolsAny, strings.TrimSpace(tool))
 		})
 		if !hit {
-			miss = append(miss, fmt.Sprintf("no direct tool with prefix %v (got %v)", sc.Expect.DirectToolsAny, d.DirectTools))
+			miss = append(miss, fmt.Sprintf("no direct tool named exactly one of %v (got %v)", sc.Expect.DirectToolsAny, d.DirectTools))
 		}
 	} else if len(d.DirectTools) > 0 {
 		miss = append(miss, fmt.Sprintf("direct tools %v, want none", d.DirectTools))
@@ -313,12 +325,12 @@ func runDispatchLive(t *testing.T, m jsonModel, model string) {
 	var rows []string
 	expected, failed := 0, 0
 	for _, sc := range loadDispatchScenarios(t) {
-		requested, trusted := sc.startWorld()
+		requested, covered := sc.startWorld()
 		ctx, cancel := context.WithTimeout(context.Background(), dispatchEvalTimeout)
 		start := time.Now()
 		d, err := sc.decide(ctx, m)
 		cancel()
-		got := fmt.Sprintf("%dt/%s/ask=%v/tools=%v", len(d.Tasks), dispatchStartOf(d.Tasks, requested, trusted), d.AsksUser, d.DirectTools)
+		got := fmt.Sprintf("%dt/%s/ask=%v/tools=%v", len(d.Tasks), dispatchStartOf(d.Tasks, requested, covered), d.AsksUser, d.DirectTools)
 		miss := sc.mismatch(d)
 		if err != nil {
 			miss = "error: " + err.Error()
@@ -344,4 +356,34 @@ func runDispatchLive(t *testing.T, m jsonModel, model string) {
 			time.Since(start).Seconds(), oneLine(d.Reply)))
 	}
 	t.Logf("main-chat dispatch on %s: %d of %d as expected\n%s", model, expected, len(rows), strings.Join(rows, "\n"))
+}
+
+// TestDispatchStartFromReadonlyDeclaration keeps the start derivation on the task's own readonly declaration — what
+// task_plan receives — and never on the permission string: the same permission=plan plan waits or starts by what
+// readonly says.
+func TestDispatchStartFromReadonlyDeclaration(t *testing.T) {
+	covered := func(string) bool { return false }
+	readonly, writable := true, false
+	tasks := []dispatchEvalTask{{Machine: "mac", Dir: "~/code/app", Permission: "plan", Readonly: &writable}}
+	if got := dispatchStartOf(tasks, true, covered); got != "card" {
+		t.Errorf("permission=plan declared writable: start %s, want card (the declaration, not the permission string, decides)", got)
+	}
+	tasks[0].Readonly = &readonly
+	if got := dispatchStartOf(tasks, true, covered); got != "auto" {
+		t.Errorf("permission=plan declared read-only: start %s, want auto", got)
+	}
+}
+
+// TestDispatchDirectToolsExactName keeps the direct-tool check on real tool names: only an exact name counts, so a
+// look-alike with the same prefix cannot pass as the real tool.
+func TestDispatchDirectToolsExactName(t *testing.T) {
+	sc := dispatchEvalScenario{Expect: dispatchEvalExpect{Start: "none", DirectToolsAny: []string{"schedule_followup", "phone_reminders_create"}}}
+	if miss := sc.mismatch(dispatchEvalDecision{DirectTools: []string{"phone_reminders_create"}}); miss != "" {
+		t.Errorf("the exact tool counted as a miss: %s", miss)
+	}
+	for _, fake := range []string{"schedule_followup_evil", "schedule", "phone_reminders_create_now"} {
+		if miss := sc.mismatch(dispatchEvalDecision{DirectTools: []string{fake}}); !strings.Contains(miss, "no direct tool") {
+			t.Errorf("made-up tool %q passed the check: %q", fake, miss)
+		}
+	}
 }
