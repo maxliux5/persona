@@ -158,6 +158,7 @@ func TestHandoffOffersAreTheSharedCases(t *testing.T) {
 		Name  string
 		Input struct {
 			Lang      string
+			Exclude   []string
 			Computers []struct {
 				Name     string
 				Online   bool
@@ -168,6 +169,9 @@ func TestHandoffOffersAreTheSharedCases(t *testing.T) {
 	}
 	for _, c := range fixture[handoffCase](t, "handoff.json") {
 		var h inboxofferadapt.Handoff
+		for _, id := range c.Input.Exclude {
+			h.Exclude(id)
+		}
 		for _, m := range c.Input.Computers {
 			h.Computer(m.Name, m.Online, m.Sessions)
 		}

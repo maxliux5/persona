@@ -6,12 +6,12 @@ import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type 
 import { errorText } from "../../lib/api";
 import { handOffSourceKey, recallHandOff } from "../../lib/handoff-memory";
 import { itemKey, type InboxItem } from "../../lib/inbox";
-import { agentChoices, agentPath, handOffPresets, setTypedAsk, startTarget, useTypedAsk, type AgentChoice, type HandOffJob, type HandOffPreset, type HandOffTarget } from "../../lib/inbox-handoff";
+import { agentChoices, agentPath, conversationChoices, handOffMenuSections, handOffPresets, setTypedAsk, startTarget, useTypedAsk, type AgentChoice, type ConversationChoice, type HandOffJob, type HandOffPreset, type HandOffTarget } from "../../lib/inbox-handoff";
 import { browserStartKeys } from "../../lib/new-agent";
 import { t } from "../../i18n";
 import { cx, EASE, Menu, toast, useMenu, type MenuItem } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
-import { handOffs, handOffToNewAgent, ownAgents, queueHandOff, targetName } from "./handoff-send";
+import { conversationChoiceTitle, handOffs, handOffToNewAgent, ownAgents, ownConversations, queueHandOff, targetName } from "./handoff-send";
 
 const PRESET_ICONS: Record<string, IconName> = { summarize: "list", background: "search", handle: "agent" };
 
@@ -63,14 +63,24 @@ export function InboxHandOffBar({ item, page, handOff, draft, field, control }: 
   const box = useRef<HTMLDivElement>(null);
   const presets = useMemo(() => handOffPresets(page?.handoff), [page?.handoff]);
   // where it goes: this source's last target while it is still offered (Last time), else the main chat; resolved once
-  // the item's page says which Agents can take it, and again only until the user picks one
-  const [picked, setPicked] = useState<{ target: HandOffTarget; lastTime: boolean; gone: boolean } | null>(null);
+  // the item's page says which conversations and Agents can take it, and again only until the user picks one
+  const [picked, setPicked] = useState<{ target: HandOffTarget; lastTime: boolean; gone: "agent" | "conversation" | null } | null>(null);
   const start = useMemo(() => {
     const memory = handOffSourceKey(item.source, item.mutes);
-    const own = ownAgents();
-    const { first, more } = agentChoices(page?.handoff, own);
-    const { target, resolved } = startTarget(memory ? recallHandOff(memory) : null, [...first, ...more, ...own]);
-    return { target, lastTime: Boolean(resolved?.lastTime), gone: Boolean(resolved?.gone) };
+    const stored = memory ? recallHandOff(memory) : null;
+    const ownA = ownAgents();
+    const ownC = ownConversations(item.manager);
+    const { first: firstA, more: moreA } = agentChoices(page?.handoff, ownA);
+    const { first: firstC } = conversationChoices(page?.handoff, ownC);
+    const offeredConvs = page?.handoff && Array.isArray(page.handoff.conversations)
+      ? (Number(page.handoff.more_conversations) > 0 ? [...firstC, ...ownC] : firstC)
+      : ownC;
+    const { target, resolved } = startTarget(stored, [...firstA, ...moreA, ...ownA], offeredConvs);
+    return {
+      target,
+      lastTime: Boolean(resolved?.lastTime),
+      gone: resolved?.gone ? (stored?.startsWith("conversation:") ? "conversation" as const : "agent" as const) : null,
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the item is its key; read again when its page comes
   }, [key, page?.handoff]);
   const at = picked ?? start;
@@ -119,7 +129,7 @@ export function InboxHandOffBar({ item, page, handOff, draft, field, control }: 
       control.current = null;
     };
   });
-  const choose = (to: HandOffTarget) => setPicked({ target: to, lastTime: false, gone: false });
+  const choose = (to: HandOffTarget) => setPicked({ target: to, lastTime: false, gone: null });
   const newAgent = () => {
     const ask = text.trim() || presets[0]?.ask || "";
     handOffToNewAgent(item, ask, (agent) => {
@@ -129,18 +139,35 @@ export function InboxHandOffBar({ item, page, handOff, draft, field, control }: 
   };
 
   const menuItems = (): MenuItem[] => {
-    const { first, more } = agentChoices(page?.handoff, ownAgents());
-    const on = (to: HandOffTarget) => (target.kind === "agent" && to.kind === "agent" ? agentPath(target) === agentPath(to) : target.kind === to.kind);
+    const sections = handOffMenuSections(
+      conversationChoices(page?.handoff, ownConversations(item.manager)),
+      agentChoices(page?.handoff, ownAgents()),
+    );
+    const on = (to: HandOffTarget) => {
+      if (target.kind !== to.kind) return false;
+      if (target.kind === "agent" && to.kind === "agent") return agentPath(target) === agentPath(to);
+      if (target.kind === "conversation" && to.kind === "conversation") return agentPath(target) === agentPath(to);
+      return true;
+    };
     const last = (to: HandOffTarget) => (at.lastTime && on(to) ? t("inbox-inboxdialogs.last_time") : undefined);
     const row = (to: HandOffTarget, key: string, label: string, icon: IconName, detail?: string): MenuItem =>
       ({ key, label, detail, icon, radio: true, checked: on(to), tag: last(to), onSelect: () => choose(to) });
-    const agentRow = (a: AgentChoice) => row({ kind: "agent", ...a }, `agent:${agentPath(a)}`, a.title || t("inbox-quick.agent"), "agent", a.machine);
+    const convRow = (c: ConversationChoice) =>
+      row({ kind: "conversation", ...c }, `conversation:${agentPath(c)}`, conversationChoiceTitle(c.title), "chat");
+    const agentRow = (a: AgentChoice) =>
+      row({ kind: "agent", ...a }, `agent:${agentPath(a)}`, a.title || t("inbox-quick.agent"), "agent", a.machine);
     return [
       row({ kind: "main" }, "main", t("inbox-quick.target_main"), "spark"),
       row({ kind: "new" }, "new", t("inbox-quick.target_new"), "compose"),
+      ...sections.conversations.top.map(convRow),
+      ...(sections.conversations.overflow.length
+        ? [{ key: "more-conversations", label: t("inbox-quick.more_conversations"), icon: "more" as const, children: sections.conversations.overflow.map(convRow), onSelect: () => {} }]
+        : []),
       { key: "new-agent", label: t("inbox-inboxdialogs.target_new_agent"), icon: "plus", divider: true, onSelect: newAgent },
-      ...first.map(agentRow),
-      ...(more.length ? [{ key: "more", label: t("inbox-quick.more_agents"), icon: "more" as const, children: more.map(agentRow), onSelect: () => {} }] : []),
+      ...sections.agents.top.map(agentRow),
+      ...(sections.agents.overflow.length
+        ? [{ key: "more", label: t("inbox-quick.more_agents"), icon: "more" as const, children: sections.agents.overflow.map(agentRow), onSelect: () => {} }]
+        : []),
     ];
   };
 
@@ -166,13 +193,17 @@ export function InboxHandOffBar({ item, page, handOff, draft, field, control }: 
           )}
           {handOff && <span className="ml-auto shrink-0 pl-2 text-submeta whitespace-nowrap text-ink-3 max-sm:hidden">{t("inbox-quick.one_tap_hint")}</span>}
         </div>
-        {handOff && at.gone && <p className="mt-2 text-label text-orange" data-testid="handoff-last-gone">{t("inbox-inboxdialogs.last_gone")}</p>}
+        {handOff && at.gone && (
+          <p className="mt-2 text-label text-orange" data-testid="handoff-last-gone">
+            {t(at.gone === "conversation" ? "inbox-inboxdialogs.last_conversation_gone" : "inbox-inboxdialogs.last_gone")}
+          </p>
+        )}
         {handOff && (
           <div className="mt-2.5 flex items-end gap-2">
             <button type="button" onClick={menu.open} aria-haspopup="menu" aria-expanded={Boolean(menu.anchor)} data-handoff-target
               aria-label={t("inbox-quick.target_label", { target: targetName(target) })}
               className="inline-flex h-9 max-w-[40%] shrink-0 items-center gap-1.5 rounded-control bg-field px-2.5 text-meta whitespace-nowrap text-ink transition-colors duration-150 hover:bg-hover-2">
-              <Icon name={target.kind === "main" ? "spark" : target.kind === "new" ? "compose" : "agent"} size={13} className="shrink-0 text-ink-2" />
+              <Icon name={target.kind === "main" ? "spark" : target.kind === "new" ? "compose" : target.kind === "conversation" ? "chat" : "agent"} size={13} className="shrink-0 text-ink-2" />
               <span className="min-w-0 truncate">{t("inbox-quick.hand_to", { target: targetName(target) })}</span>
               {at.lastTime && <span className="shrink-0 rounded-full bg-accent px-1.5 text-submeta leading-5 font-medium text-white">{t("inbox-inboxdialogs.last_time")}</span>}
               <Icon name="chevron" size={11} className="shrink-0 text-ink-3" />

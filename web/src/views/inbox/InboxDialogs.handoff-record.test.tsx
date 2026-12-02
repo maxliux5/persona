@@ -22,10 +22,11 @@ vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../..
 
 import { setPairedToken, setToken } from "../../lib/api";
 import { reloadInbox, resetInboxForTests, type InboxItem } from "../../lib/inbox";
+import { machineID, sessionID } from "../../lib/ids-wire";
 import { resetMessageFeedback, settleMessageEcho } from "../../lib/message-send";
 import { openNewAgent, type NewAgentPreset } from "../../lib/new-agent";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
-import { keepFailed, retryOutbox } from "../../lib/outbox";
+import { adoptedConversation, keepFailed, retryOutbox } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
 import type { Session } from "../../lib/types";
 import { HandOffDialog } from "./InboxDialogs";
@@ -242,6 +243,35 @@ describe("Hand to AI: where the item went", () => {
     await vi.waitFor(() => expect(records()).toHaveLength(1));
     expect(records()[0].header).toBe("m-1");
   });
+
+  it("an existing Persona conversation delivers, adopts under the item's manager, and records as a conversation", async () => {
+    await reloadInbox();
+    act(() => root.render(
+      <HandOffDialog
+        item={item("m-1")}
+        onClose={() => {}}
+        offers={{
+          presets: [],
+          targets: [],
+          more: 0,
+          conversations: [{ machine_id: machineID("mac"), session_id: sessionID("c-plan"), title: "Q4 Planning", active_at: "2026-12-01T00:00:00Z" }],
+        }}
+      />,
+    ));
+    pick("Q4 Planning");
+    await act(async () => sendButton().click());
+    await vi.waitFor(() => expect(records()).toHaveLength(1));
+    expect(calls.some((c) => c.method === "POST" && c.url === "/api/v1/sessions/mac/c-plan/messages")).toBe(true);
+    expect(records()[0].header).toBe("m-1");
+    expect(records()[0].body).toEqual({
+      session: { machine_id: "mac", session_id: "c-plan" },
+      kind: "conversation",
+      title: "Q4 Planning",
+      client_id: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/),
+    });
+    expect(adoptedConversation("c-plan")).toEqual({ machine: "mac", manager: "m-1" });
+    expect(navigate).toHaveBeenCalledWith({ name: "persona", sid: "c-plan" });
+  });
 });
 
 describe("Hand to AI: a record that fails", () => {
@@ -304,6 +334,36 @@ describe("Hand to AI: nothing records what did not get there", () => {
     act(() => ([...document.body.querySelectorAll('[role="radio"]')].find((b) => b.textContent?.includes("Release check")) as HTMLButtonElement).click());
     await act(async () => sendButton().click());
     await vi.waitFor(() => expect(calls.some((c) => c.url === "/api/v1/sessions/mac/s1/messages")).toBe(true));
+    await flush();
+    expect(records()).toHaveLength(0);
+  });
+
+  it("an existing Persona conversation whose message was refused records nothing", async () => {
+    await reloadInbox();
+    const fetcher = vi.mocked(fetch);
+    const answer0 = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (url, init) => {
+      if (String(url) === "/api/v1/sessions/mac/c-plan/messages") {
+        calls.push({ url: String(url), method: init?.method ?? "GET", header: null, body: undefined });
+        return answer(409, { error: "refused", delivered: "none" });
+      }
+      return answer0(url, init);
+    });
+    act(() => root.render(
+      <HandOffDialog
+        item={item()}
+        onClose={() => {}}
+        offers={{
+          presets: [],
+          targets: [],
+          more: 0,
+          conversations: [{ machine_id: machineID("mac"), session_id: sessionID("c-plan"), title: "Q4 Planning", active_at: "2026-12-01T00:00:00Z" }],
+        }}
+      />,
+    ));
+    pick("Q4 Planning");
+    await act(async () => sendButton().click());
+    await vi.waitFor(() => expect(calls.some((c) => c.url === "/api/v1/sessions/mac/c-plan/messages")).toBe(true));
     await flush();
     expect(records()).toHaveLength(0);
   });

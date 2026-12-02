@@ -39,14 +39,28 @@ export interface AgentChoice {
   machine: string;
 }
 
-/** Where a hand-off goes: the item's manager's main conversation, a new conversation of it, or an Agent. */
-export type HandOffTarget = { kind: "main" } | { kind: "new" } | ({ kind: "agent" } & AgentChoice);
+/** An existing non-main Persona conversation a hand-off can go to, as the bar's menu names it. */
+export interface ConversationChoice {
+  machine_id: string;
+  session_id: string;
+  title: string;
+}
+
+/** Where a hand-off goes: the item's manager's main conversation, a new conversation of it, an existing Persona
+ *  conversation of it, or an Agent. */
+export type HandOffTarget =
+  | { kind: "main" }
+  | { kind: "new" }
+  | ({ kind: "conversation" } & ConversationChoice)
+  | ({ kind: "agent" } & AgentChoice);
 
 export const agentPath = (a: Pick<AgentChoice, "machine_id" | "session_id">) => `${a.machine_id}/${a.session_id}`;
 
-/** How many Agents the menu shows before More…, and at most in all (the iPhone's). */
+/** How many Agents or conversations the menu shows before More…, and at most in all (the iPhone's). */
 export const AGENTS_IN_MENU = 3;
 export const AGENTS_LISTED = 12;
+export const CONVERSATIONS_IN_MENU = 3;
+export const CONVERSATIONS_LISTED = 12;
 
 /**
  * The Agents the bar's menu offers: the manager's (its three newest, `targets`) and, under More…, the others this
@@ -61,12 +75,88 @@ export function agentChoices(offers: Pick<InboxHandoffOffers, "targets" | "more"
   return { first, more };
 }
 
+/**
+ * The existing Persona conversations the bar's menu offers: the item's manager's (its three newest, `conversations`)
+ * and, under More chats…, the others this client lists for that manager, only when the manager counts more
+ * (`more_conversations`). From an older hub (no `conversations` field): this client's own list for the item's manager,
+ * three, then the rest under More chats….
+ */
+export function conversationChoices(
+  offers: Pick<InboxHandoffOffers, "conversations" | "more_conversations"> | null | undefined,
+  own: ConversationChoice[],
+): { first: ConversationChoice[]; more: ConversationChoice[] } {
+  if (!offers || !Array.isArray(offers.conversations)) {
+    return { first: own.slice(0, CONVERSATIONS_IN_MENU), more: own.slice(CONVERSATIONS_IN_MENU, CONVERSATIONS_LISTED) };
+  }
+  const first = offers.conversations.map((c) => ({ machine_id: c.machine_id, session_id: c.session_id, title: c.title }));
+  const taken = new Set(first.map(agentPath));
+  const more = Number(offers.more_conversations) > 0
+    ? own.filter((c) => !taken.has(agentPath(c))).slice(0, CONVERSATIONS_LISTED - first.length)
+    : [];
+  return { first, more };
+}
+
+/** Packs up to `budget` top-level slots (at most 3 direct rows, folding overflow into one submenu slot). */
+function packMenuSection<T>(all: T[], budget: number): { top: T[]; overflow: T[] } {
+  if (budget <= 0 || !all.length) return { top: [], overflow: [] };
+  const direct = Math.min(3, budget);
+  if (all.length <= direct) return { top: all, overflow: [] };
+  const shown = Math.max(0, Math.min(3, budget - 1));
+  return { top: all.slice(0, shown), overflow: all.slice(shown) };
+}
+
+/** Splits the 4 top-level menu slots left after Main chat, New chat and New agent… between existing Persona
+ *  conversations and live Agents so the target menu stays at most 7 top-level items (#13396). */
+export function handOffMenuSections(
+  conversations: { first: ConversationChoice[]; more: ConversationChoice[] },
+  agents: { first: AgentChoice[]; more: AgentChoice[] },
+): {
+  conversations: { top: ConversationChoice[]; overflow: ConversationChoice[] };
+  agents: { top: AgentChoice[]; overflow: AgentChoice[] };
+} {
+  const allConvs = [...conversations.first, ...conversations.more];
+  const allAgents = [...agents.first, ...agents.more];
+  const convNeed = Math.min(allConvs.length, 4);
+  const agentNeed = Math.min(allAgents.length, 4);
+  let convBudget: number;
+  let agentBudget: number;
+  if (convNeed + agentNeed <= 4) {
+    convBudget = convNeed;
+    agentBudget = agentNeed;
+  } else if (convNeed <= 1) {
+    convBudget = convNeed;
+    agentBudget = 4 - convNeed;
+  } else if (agentNeed <= 1) {
+    agentBudget = agentNeed;
+    convBudget = 4 - agentNeed;
+  } else {
+    convBudget = 2;
+    agentBudget = 2;
+  }
+  return {
+    conversations: packMenuSection(allConvs, convBudget),
+    agents: packMenuSection(allAgents, agentBudget),
+  };
+}
+
 /** Where the bar starts: where this item's source went last time while that is still offered (marked Last time), the
- *  main chat with a word when that Agent is gone, else the main chat (#2121). `stored`: the source's memory. */
-export function startTarget(stored: string | null | undefined, agents: AgentChoice[]): { target: HandOffTarget; resolved: ResolvedHandOff | null } {
-  const resolved = resolveHandOff(stored, (path) => agents.some((a) => agentPath(a) === path));
+ *  main chat with a word when that Agent or conversation is gone, else the main chat (#2121). `stored`: the source's memory. */
+export function startTarget(
+  stored: string | null | undefined,
+  agents: AgentChoice[],
+  conversations: ConversationChoice[] = [],
+): { target: HandOffTarget; resolved: ResolvedHandOff | null } {
+  const resolved = resolveHandOff(
+    stored,
+    (path) => agents.some((a) => agentPath(a) === path),
+    (path) => conversations.some((c) => agentPath(c) === path),
+  );
   if (!resolved) return { target: { kind: "main" }, resolved };
   if (resolved.target === "new") return { target: { kind: "new" }, resolved };
+  if (resolved.target.startsWith("conversation:")) {
+    const c = conversations.find((x) => agentPath(x) === resolved.target.slice("conversation:".length));
+    if (c) return { target: { kind: "conversation", ...c }, resolved };
+  }
   if (resolved.target.startsWith("agent:")) {
     const a = agents.find((x) => agentPath(x) === resolved.target.slice("agent:".length));
     if (a) return { target: { kind: "agent", ...a }, resolved };

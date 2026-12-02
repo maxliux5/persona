@@ -6,6 +6,8 @@
   "with_key": "{label} ({key})",
   "target_main": "Main chat",
   "target_new": "New chat",
+  "conversation": "Chat",
+  "more_conversations": "More chats…",
   "agent": "Agent",
   "more_agents": "More…",
   "target_label": "Hand to: {target}",

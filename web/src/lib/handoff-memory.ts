@@ -10,7 +10,7 @@ export const HANDOFF_MEMORY_LIMIT = 200;
 /** Most specific first: an item from a repository goes by the repository, not by who wrote it. */
 const TAGS = ["repo", "chat", "sender"];
 
-/** "main" | "new" | "agent:<machine>/<session>". */
+/** "main" | "new" | "conversation:<machine>/<session>" | "agent:<machine>/<session>". */
 export type StoredTarget = string;
 
 interface Entry {
@@ -18,8 +18,8 @@ interface Entry {
   target: StoredTarget;
 }
 
-/** What to preselect: the target, whether it is the remembered one (Last time), and whether a remembered Agent was gone
- *  so the main chat stands in (said once). */
+/** What to preselect: the target, whether it is the remembered one (Last time), and whether a remembered Agent or
+ *  conversation was gone so the main chat stands in (said once). */
 export interface ResolvedHandOff {
   target: StoredTarget;
   lastTime: boolean;
@@ -39,15 +39,25 @@ export function agentTarget(machineId: string, sessionId: string): StoredTarget 
   return `agent:${machineId}/${sessionId}`;
 }
 
-/** The remembered target while it is still there. A remembered Agent no longer listed resolves to the main chat
- *  (`gone`); nothing remembered, or a value that doesn't read, is null: the dialog's own default. */
-export function resolveHandOff(stored: string | null | undefined, isListed: (path: string) => boolean): ResolvedHandOff | null {
+export function conversationTarget(machineId: string, sessionId: string): StoredTarget {
+  return `conversation:${machineId}/${sessionId}`;
+}
+
+/** The remembered target while it is still there. A remembered Agent or conversation no longer listed resolves to the
+ *  main chat (`gone`); nothing remembered, or a value that doesn't read, is null: the dialog's own default. */
+export function resolveHandOff(
+  stored: string | null | undefined,
+  isListed: (path: string) => boolean,
+  isConversationListed: (path: string) => boolean = isListed,
+): ResolvedHandOff | null {
   if (stored === "main" || stored === "new") return { target: stored, lastTime: true, gone: false };
-  if (!stored?.startsWith("agent:")) return null;
-  const path = stored.slice("agent:".length);
+  const kind = stored?.startsWith("agent:") ? "agent" : stored?.startsWith("conversation:") ? "conversation" : null;
+  if (!kind || !stored) return null;
+  const path = stored.slice(kind.length + 1);
   const slash = path.indexOf("/");
   if (slash <= 0 || slash === path.length - 1) return null;
-  if (!isListed(path)) return { target: "main", lastTime: false, gone: true };
+  const listed = kind === "agent" ? isListed(path) : isConversationListed(path);
+  if (!listed) return { target: "main", lastTime: false, gone: true };
   return { target: stored, lastTime: true, gone: false };
 }
 

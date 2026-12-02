@@ -4,12 +4,13 @@
 // chip's words are its manager's in this page's language.
 import { api, ApiError, errorText } from "../../lib/api";
 import { startConversation } from "../../lib/assistant-start";
+import { conversationTitle } from "../../lib/conversations";
 import { baseName, sessionTitle, uuid } from "../../lib/format";
-import { agentTarget, handOffSourceKey, recallHandOff, rememberHandOff } from "../../lib/handoff-memory";
+import { agentTarget, conversationTarget, handOffSourceKey, recallHandOff, rememberHandOff } from "../../lib/handoff-memory";
 import { handOffToMain, itemKey, itemPath, itemRequest, type InboxItem } from "../../lib/inbox";
-import { HandOffQueue, setTypedAsk, startTarget, typedAsk, type AgentChoice, type HandOffJob, type HandOffPreset, type HandOffTarget } from "../../lib/inbox-handoff";
+import { HandOffQueue, setTypedAsk, startTarget, typedAsk, type AgentChoice, type ConversationChoice, type HandOffJob, type HandOffPreset, type HandOffTarget } from "../../lib/inbox-handoff";
 import { handOffContext, handOffMessage, recordHandOff } from "../../lib/inbox-page";
-import { ownerHeaders } from "../../lib/manager-choice";
+import { ownerHeaders, sameManager, shownManager } from "../../lib/manager-choice";
 import { machineWithHub } from "../../lib/mesh";
 import { openNewAgent } from "../../lib/new-agent";
 import { isTransient } from "../../lib/ops";
@@ -18,7 +19,7 @@ import { conversationPage } from "../../lib/conversation-page";
 import { navigate } from "../../lib/router";
 import { getState, refreshAssistant } from "../../lib/store";
 import { t } from "../../i18n";
-import { handOffAgents } from "./HandOffTargets";
+import { handOffAgents, handOffConversations } from "./HandOffTargets";
 
 type Place = { machine_id: string; session_id: string };
 
@@ -42,13 +43,19 @@ async function message(job: HandOffJob<InboxItem>): Promise<string> {
 /** This source goes there next time (#2121). */
 function remember(item: InboxItem, target: HandOffTarget) {
   const key = handOffSourceKey(item.source, item.mutes);
-  if (key) rememberHandOff(key, target.kind === "agent" ? agentTarget(target.machine_id, target.session_id) : target.kind);
+  if (!key) return;
+  const stored = target.kind === "agent"
+    ? agentTarget(target.machine_id, target.session_id)
+    : target.kind === "conversation"
+      ? conversationTarget(target.machine_id, target.session_id)
+      : target.kind;
+  rememberHandOff(key, stored);
 }
 
 async function deliver(job: HandOffJob<InboxItem>): Promise<void> {
   const { item, target } = job;
-  if (target.kind === "agent") {
-    // the Agent's outbox keeps it: a Retry is that entry again, not a second message
+  if (target.kind === "agent" || target.kind === "conversation") {
+    // the session's outbox keeps it: a Retry is that entry again, not a second message
     const prior = outboxIds.get(job.id);
     const entry = prior ? retryOutboxEntry(target.machine_id, target.session_id, prior) : queueToSession(target.machine_id, target.session_id, { text: await message(job) });
     outboxIds.set(job.id, entry.id);
@@ -58,7 +65,13 @@ async function deliver(job: HandOffJob<InboxItem>): Promise<void> {
     }
     outboxIds.delete(job.id);
     places.set(job.id, target);
-    void recordHandOff(item, target, "agent", target.title || item.title);
+    if (target.kind === "conversation") {
+      adoptConversation(item.manager, target.session_id, target.machine_id);
+      void recordHandOff(item, target, "conversation", target.title);
+      void refreshAssistant().catch(() => {});
+    } else {
+      void recordHandOff(item, target, "agent", target.title || item.title);
+    }
     remember(item, target);
     return;
   }
@@ -116,10 +129,17 @@ handOffs.restore = (key, text) => {
   if (!typedAsk(key).trim()) setTypedAsk(key, text);
 };
 
+/** Display title for an existing Persona conversation target (never "New chat", which is a separate target). */
+export function conversationChoiceTitle(title?: string): string {
+  const name = conversationTitle({ title: title ?? "" });
+  return name === t("assistant-conversations.untitled") ? t("inbox-quick.conversation") : name;
+}
+
 /** The name of where a hand-off goes, for the bar and the toasts. */
 export function targetName(target: HandOffTarget): string {
   if (target.kind === "main") return t("inbox-quick.target_main");
   if (target.kind === "new") return t("inbox-quick.target_new");
+  if (target.kind === "conversation") return conversationChoiceTitle(target.title);
   return target.title || t("inbox-quick.agent");
 }
 
@@ -128,6 +148,19 @@ export function targetName(target: HandOffTarget): string {
 export function ownAgents(): AgentChoice[] {
   const { sessions, machines } = getState();
   return handOffAgents(Object.values(sessions).flat(), machines).map((s) => ({ machine_id: s.machine_id, session_id: s.session_id, title: sessionTitle(s), machine: machineWithHub(s.machine_id, machines) }));
+}
+
+/** Existing non-main Persona conversations of `manager` this client lists as able to take a hand-off, newest first.
+ *  Empty when `manager` is not the currently loaded assistant, so another manager's main chat or background supervisor
+ *  is never mislisted; newer hubs supply `offers.conversations` directly from the item's owning manager. */
+export function ownConversations(manager?: string): ConversationChoice[] {
+  const { assistant, sessions, machines } = getState();
+  if (!assistant || !sameManager(manager, shownManager())) return [];
+  return handOffConversations(assistant.conversations, Object.values(sessions).flat(), machines, {
+    main: assistant.main,
+    background: assistant.background_supervisor,
+    manager,
+  }).map((s) => ({ machine_id: s.machine_id, session_id: s.session_id, title: s.title?.trim() ?? "" }));
 }
 
 /** Holds `ask` for the Undo window, then hands `item` to `target`. A chip's ask names its preset, so it goes in the
@@ -148,7 +181,7 @@ export function queueHandOff(item: InboxItem, target: HandOffTarget, ask: { pres
 /** A row's one tap (Look into it in the list): where this item's source went last time, else the main chat. */
 export function rowTarget(item: InboxItem): HandOffTarget {
   const key = handOffSourceKey(item.source, item.mutes);
-  return startTarget(key ? recallHandOff(key) : null, ownAgents()).target;
+  return startTarget(key ? recallHandOff(key) : null, ownAgents(), ownConversations(item.manager)).target;
 }
 
 /** New Agent… (#5933): New agent with the item as the card over the first message and `ask` as the message; nothing is

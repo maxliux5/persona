@@ -18,6 +18,9 @@
     {"name": "agent_gone", "remembered": "agent:macbook/s1", "listed": ["macbook/s2"], "target": "main", "last_time": false, "gone": true},
     {"name": "main_remembered", "remembered": "main", "listed": [], "target": "main", "last_time": true, "gone": false},
     {"name": "new_chat_remembered", "remembered": "new", "listed": [], "target": "new", "last_time": true, "gone": false, "needs_new_chat": true},
+    {"name": "listed_conversation", "remembered": "conversation:macbook/c1", "listed": ["macbook/c1", "macbook/c2"], "target": "conversation:macbook/c1", "last_time": true, "gone": false, "needs_conversation": true},
+    {"name": "conversation_gone", "remembered": "conversation:macbook/c1", "listed": ["macbook/c2"], "target": "main", "last_time": false, "gone": true, "needs_conversation": true},
+    {"name": "unreadable_conversation_is_nothing", "remembered": "conversation:", "listed": [], "target": null, "last_time": false, "gone": false, "needs_conversation": true},
     {"name": "unreadable_is_nothing", "remembered": "agent:", "listed": [], "target": null, "last_time": false, "gone": false}
   ],
   "recency": {

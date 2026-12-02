@@ -156,6 +156,18 @@ type InboxHandoffAgent struct {
 	ActiveAt time.Time `json:"active_at"`
 }
 
+// InboxHandoffConversation: an existing non-main Persona conversation the item can be handed to now: an assistant
+// conversation of the item's manager, not archived or deleted, on a computer that is online, taking messages, and not
+// the main chat, background supervisor, internal inbox-handling chat, guest chat, meeting room, or another space.
+type InboxHandoffConversation struct {
+	MachineID wireids.MachineID `json:"machine_id"`
+	SessionID wireids.SessionID `json:"session_id"`
+	// The conversation's title; empty when untitled.
+	Title string `json:"title"`
+	// When the conversation last changed (the session's updated_at): the order, newest first.
+	ActiveAt time.Time `json:"active_at"`
+}
+
 // InboxHandoffOffers: where and how the item can be handed off, on GET /api/v1/inbox/{id} for the user's own devices.
 type InboxHandoffOffers struct {
 	// The one-tap asks in the order a client draws them; the first is the default ask.
@@ -164,13 +176,20 @@ type InboxHandoffOffers struct {
 	Targets []InboxHandoffAgent `json:"targets"`
 	// How many more Agents can take it beyond targets.
 	More int `json:"more"`
+	// The three existing Persona conversations that can take it and changed last, newest first. Absent from managers
+	// before #20431.
+	Conversations []InboxHandoffConversation `json:"conversations,omitzero"`
+	// How many more existing Persona conversations can take it beyond conversations. Absent when zero or from managers
+	// before #20431.
+	MoreConversations int `json:"more_conversations,omitempty"`
 }
 
 // inboxOffersDefs makes a value of each definition, for tests that read examples by definition name.
 var inboxOffersDefs = map[string]func() any{
-	"InboxItemOffers":       func() any { return new(InboxItemOffers) },
-	"InboxSuggestionOffers": func() any { return new(InboxSuggestionOffers) },
-	"InboxHandoffPreset":    func() any { return new(InboxHandoffPreset) },
-	"InboxHandoffAgent":     func() any { return new(InboxHandoffAgent) },
-	"InboxHandoffOffers":    func() any { return new(InboxHandoffOffers) },
+	"InboxItemOffers":          func() any { return new(InboxItemOffers) },
+	"InboxSuggestionOffers":    func() any { return new(InboxSuggestionOffers) },
+	"InboxHandoffPreset":       func() any { return new(InboxHandoffPreset) },
+	"InboxHandoffAgent":        func() any { return new(InboxHandoffAgent) },
+	"InboxHandoffConversation": func() any { return new(InboxHandoffConversation) },
+	"InboxHandoffOffers":       func() any { return new(InboxHandoffOffers) },
 }

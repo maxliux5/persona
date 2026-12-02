@@ -6,6 +6,8 @@
   "with_key": "{label}（{key}）",
   "target_main": "メインチャット",
   "target_new": "新しいチャット",
+  "conversation": "チャット",
+  "more_conversations": "その他のチャット…",
   "agent": "Agent",
   "more_agents": "その他…",
   "target_label": "任せる相手：{target}",

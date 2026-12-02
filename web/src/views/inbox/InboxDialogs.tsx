@@ -1,7 +1,7 @@
 // What can be done with one item besides reading it (docs/assistant/inbox.md "Item actions"): "AI draft reply" (a reply in the
 // user's voice, edited and sent from here) and "Hand to AI" (the item as <persona-context> to Persona or a running agent;
 // Persona's main conversation may then write back to the item).
-import { defaultManager, ownerHeaders } from "../../lib/manager-choice";
+import { defaultManager, ownerHeaders, sameManager, shownManager } from "../../lib/manager-choice";
 import { BindingDialog } from "../../features/external-sources/BindingDialog";
 import type { ExternalSourceBindingEditorProps } from "../../features/external-sources/ExternalSourceBindingEditor";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -10,6 +10,8 @@ import { startConversation } from "../../lib/assistant-start";
 import { adoptConversation, askPersonaOf, noteSent, sendToSession } from "../../lib/outbox";
 import { baseName, sessionTitle, stateOf, uuid } from "../../lib/format";
 import { agentDraft, connectorReference, handOffToMain, isLark, itemKey, itemPath, itemRequest, keepDropped, sendReply, useDroppedChanges, setDone, unsentReplies, type InboxItem } from "../../lib/inbox";
+import { agentPath, conversationChoices, type ConversationChoice } from "../../lib/inbox-handoff";
+import type { InboxHandoffOffers } from "../../lib/inbox-offers-wire";
 import { docChangeKey, docChangeLine, HANDOFF_PRESETS, handOffContext, handOffMessage, keptChanges, openInboxConversation, recordHandOff } from "../../lib/inbox-page";
 import { isTransient } from "../../lib/ops";
 import { hasFinePointer } from "../../lib/viewport";
@@ -19,14 +21,15 @@ import { navigate } from "../../lib/router";
 import { openNewAgent } from "../../lib/new-agent";
 import { refreshAssistant, useStore } from "../../lib/store";
 import type { Machine, Session } from "../../lib/types";
-import { agentTarget, handOffSourceKey, recallHandOff, rememberHandOff, resolveHandOff } from "../../lib/handoff-memory";
+import { agentTarget, conversationTarget, handOffSourceKey, recallHandOff, rememberHandOff, resolveHandOff } from "../../lib/handoff-memory";
 import { t } from "../../i18n";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
 import { Icon } from "../../ui/icons";
 import { Spark } from "./InboxParts";
 import { useItemReadOnly } from "./item-write-gate";
-import { handOffAgents, Target, TARGET_SUB } from "./HandOffTargets";
+import { handOffAgents, handOffConversations, Target, TARGET_SUB } from "./HandOffTargets";
+import { conversationChoiceTitle } from "./handoff-send";
 import { OutboundSenderPicker, useOutboundSenderSelection } from "../chat/outbound-sender";
 import { invalidateInboxSenders, isEligibleInboxSenderItem, isSenderInvalidationCode, useInboxSenders } from "./outbound-senders";
 
@@ -267,17 +270,65 @@ const sameSession = (a: Session, b: Session) => a.machine_id === b.machine_id &&
 // The name shown on the Agent row, without sessionTitle's localized "untitled" fallback: the manager supplies that instead.
 const handOffAgentTitle = (s: Session) => s.title?.trim() || baseName(s.cwd);
 
-/** Hands the item to Persona (its manager's main conversation by default, which may write back to the item, or a new
- *  one) or to a running agent, as a <persona-context> plus the ask. The item's source remembers where it went (#2121). */
-export function HandOffDialog({ item, onClose, presets = HANDOFF_PRESETS }: { item: InboxItem; onClose: () => void; /** the asks to offer, the first the default: the item's manager's (#19151), else this client's */ presets?: string[] }) {
+type DialogTarget =
+  | { kind: "main" }
+  | { kind: "new" }
+  | ({ kind: "conversation" } & ConversationChoice)
+  | { kind: "agent"; session: Session };
+
+/** Hands the item to Persona (its manager's main conversation by default, which may write back to the item, a new
+ *  one, or an existing Persona conversation) or to a running agent, as a <persona-context> plus the ask. The item's
+ *  source remembers where it went (#2121). */
+export function HandOffDialog({ item, onClose, presets = HANDOFF_PRESETS, offers }: {
+  item: InboxItem;
+  onClose: () => void;
+  /** the asks to offer, the first the default: the item's manager's (#19151), else this client's */
+  presets?: string[];
+  /** the item's manager's hand-off offers (conversations, targets); absent from older hubs */
+  offers?: InboxHandoffOffers;
+}) {
   const sessions = useStore((s) => s.sessions);
   const machines = useStore((s) => s.machines);
+  const assistant = useStore((s) => s.assistant);
   const [ask, setAsk] = useState("");
-  // Where this item's source went last time (#2121): resolved once, against the agents listed when the dialog opened.
+  const ownConvs = useMemo<ConversationChoice[]>(() => {
+    if (!assistant || !sameManager(item.manager, shownManager())) return [];
+    return handOffConversations(assistant.conversations, Object.values(sessions).flat(), machines, {
+      main: assistant.main,
+      background: assistant.background_supervisor,
+      manager: item.manager,
+    }).map((s) => ({ machine_id: s.machine_id, session_id: s.session_id, title: s.title?.trim() ?? "" }));
+  }, [assistant, sessions, machines, item.manager]);
+  const convOffer = useMemo(() => conversationChoices(offers, ownConvs), [offers, ownConvs]);
+  const offeredConvs = useMemo<ConversationChoice[]>(() => {
+    if (offers && Array.isArray(offers.conversations)) {
+      return Number(offers.more_conversations) > 0 ? [...convOffer.first, ...ownConvs] : convOffer.first;
+    }
+    return ownConvs;
+  }, [offers, convOffer, ownConvs]);
+  // Where this item's source went last time (#2121): resolved once, against the conversations and agents listed when the dialog opened.
   const memoryKey = handOffSourceKey(item.source, item.mutes);
-  const [last] = useState(() => resolveHandOff(memoryKey ? recallHandOff(memoryKey) : null, (path) => listedAgent(sessions, machines, path) !== undefined));
+  const [storedLast] = useState(() => (memoryKey ? recallHandOff(memoryKey) : null));
+  const [last] = useState(() =>
+    resolveHandOff(
+      storedLast,
+      (path) => listedAgent(sessions, machines, path) !== undefined,
+      (path) => offeredConvs.some((c) => agentPath(c) === path),
+    ),
+  );
   const lastAgent = last?.target.startsWith("agent:") ? listedAgent(sessions, machines, last.target.slice("agent:".length)) : undefined;
-  const [target, setTarget] = useState<"main" | "new" | Session>(() => lastAgent ?? (last?.target === "new" ? "new" : "main"));
+  const lastConversation = last?.target.startsWith("conversation:")
+    ? offeredConvs.find((c) => agentPath(c) === last.target.slice("conversation:".length))
+    : undefined;
+  const [target, setTarget] = useState<DialogTarget>(() =>
+    lastAgent
+      ? { kind: "agent", session: lastAgent }
+      : lastConversation
+        ? { kind: "conversation", ...lastConversation }
+        : last?.target === "new"
+          ? { kind: "new" }
+          : { kind: "main" },
+  );
   // Off for every target: handing work on does not, by itself, finish the item. The user's own choice stays.
   const [markDone, setMarkDone] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -285,16 +336,32 @@ export function HandOffDialog({ item, onClose, presets = HANDOFF_PRESETS }: { it
   // The main conversation's hand-off being tried: the same text again after no answer is the same hand-off.
   const attempt = useRef<{ text: string; id: string } | null>(null);
 
+  const conversations = useMemo(() => {
+    const latest = [...convOffer.first, ...convOffer.more].slice(0, 8);
+    return lastConversation && !latest.some((c) => agentPath(c) === agentPath(lastConversation))
+      ? [lastConversation, ...latest]
+      : latest;
+  }, [convOffer, lastConversation]);
   // The 8 agents worked on most recently, on computers that are online now, and the one this source went to last time.
   const agents = useMemo(() => {
     const latest = handOffAgents(Object.values(sessions).flat(), machines).slice(0, 8);
     return lastAgent && !latest.some((s) => sameSession(s, lastAgent)) ? [lastAgent, ...latest] : latest;
   }, [sessions, machines, lastAgent]);
-  const isLast = (t: "main" | "new" | Session) =>
-    !!last?.lastTime && (typeof t === "object" ? !!lastAgent && sameSession(t, lastAgent) : last.target === t);
+  const isLast = (t: DialogTarget) => {
+    if (!last?.lastTime) return false;
+    if (t.kind === "agent") return !!lastAgent && sameSession(t.session, lastAgent);
+    if (t.kind === "conversation") return !!lastConversation && agentPath(t) === agentPath(lastConversation);
+    return last.target === t.kind;
+  };
   // This source goes there next time.
   const remember = () => {
-    if (memoryKey) rememberHandOff(memoryKey, typeof target === "object" ? agentTarget(target.machine_id, target.session_id) : target);
+    if (!memoryKey) return;
+    const stored = target.kind === "agent"
+      ? agentTarget(target.session.machine_id, target.session.session_id)
+      : target.kind === "conversation"
+        ? conversationTarget(target.machine_id, target.session_id)
+        : target.kind;
+    rememberHandOff(memoryKey, stored);
   };
 
   // "New agent…" (#5933): New agent over this dialog, with the item as the card over the first message (the same
@@ -331,7 +398,7 @@ export function HandOffDialog({ item, onClose, presets = HANDOFF_PRESETS }: { it
     try {
       const full = await api<InboxItem>(itemPath(item.id), { headers: itemRequest(item) });
       const text = handOffMessage({ ...item, ...full }, ask.trim() || presets[0] || "");
-      if (target === "main") {
+      if (target.kind === "main") {
         const id = attempt.current?.text === text ? attempt.current.id : uuid();
         attempt.current = { text, id };
         let to;
@@ -363,14 +430,29 @@ export function HandOffDialog({ item, onClose, presets = HANDOFF_PRESETS }: { it
         if (markDone) void setDone(item, true);
         return;
       }
-      if (target !== "new") {
+      if (target.kind === "conversation") {
         // the conversation opens at once with the message on its way; a failure shows there with "Retry"
+        adoptConversation(item.manager, target.session_id, target.machine_id);
         remember();
         onClose();
-        navigate({ name: "session", mid: target.machine_id, sid: target.session_id });
+        navigate(conversationPage(target.session_id, target.machine_id, item.manager));
         void sendToSession(target.machine_id, target.session_id, { text }).then((ok) => {
           if (!ok) return;
-          void recordHandOff(item, target, "agent", handOffAgentTitle(target));
+          void recordHandOff(item, target, "conversation", target.title);
+          void refreshAssistant().catch(() => {});
+          if (markDone) void setDone(item, true);
+        });
+        return;
+      }
+      if (target.kind === "agent") {
+        // the conversation opens at once with the message on its way; a failure shows there with "Retry"
+        const session = target.session;
+        remember();
+        onClose();
+        navigate({ name: "session", mid: session.machine_id, sid: session.session_id });
+        void sendToSession(session.machine_id, session.session_id, { text }).then((ok) => {
+          if (!ok) return;
+          void recordHandOff(item, session, "agent", handOffAgentTitle(session));
           if (markDone) void setDone(item, true);
         });
         return;
@@ -443,8 +525,22 @@ export function HandOffDialog({ item, onClose, presets = HANDOFF_PRESETS }: { it
 
       <p className="mt-4 mb-1.5 text-[12px] font-medium text-ink-2">{t("inbox-inboxdialogs.target_label")}</p>
       <div role="radiogroup" aria-label={t("inbox-inboxdialogs.target_label")} className="max-h-[300px] divide-y divide-line overflow-y-auto rounded-card bg-surface shadow-card">
-        <Target on={target === "main"} badge={isLast("main") && <LastTime />} onPick={() => setTarget("main")} title={t("inbox-inboxdialogs.target_main")} sub={t("inbox-inboxdialogs.target_main_sub")} icon={<span className="flex size-6 items-center justify-center rounded-[7px] bg-accent-tint text-accent-ink"><Icon name="spark" size={12} /></span>} />
-        <Target on={target === "new"} badge={isLast("new") && <LastTime />} onPick={() => setTarget("new")} title={t("inbox-inboxdialogs.target_persona")} sub={t("inbox-inboxdialogs.target_persona_sub")} icon={<span className="flex size-6 items-center justify-center rounded-[7px] bg-field text-ink-2"><Icon name="compose" size={12} /></span>} />
+        <Target on={target.kind === "main"} badge={isLast({ kind: "main" }) && <LastTime />} onPick={() => setTarget({ kind: "main" })} title={t("inbox-inboxdialogs.target_main")} sub={t("inbox-inboxdialogs.target_main_sub")} icon={<span className="flex size-6 items-center justify-center rounded-[7px] bg-accent-tint text-accent-ink"><Icon name="spark" size={12} /></span>} />
+        <Target on={target.kind === "new"} badge={isLast({ kind: "new" }) && <LastTime />} onPick={() => setTarget({ kind: "new" })} title={t("inbox-inboxdialogs.target_persona")} sub={t("inbox-inboxdialogs.target_persona_sub")} icon={<span className="flex size-6 items-center justify-center rounded-[7px] bg-field text-ink-2"><Icon name="compose" size={12} /></span>} />
+        {conversations.map((c) => {
+          const choice: DialogTarget = { kind: "conversation", ...c };
+          return (
+            <Target
+              key={`conversation:${agentPath(c)}`}
+              on={target.kind === "conversation" && agentPath(target) === agentPath(c)}
+              badge={isLast(choice) && <LastTime />}
+              onPick={() => setTarget(choice)}
+              title={conversationChoiceTitle(c.title)}
+              sub={t("inbox-inboxdialogs.target_existing_sub")}
+              icon={<span className="flex size-6 items-center justify-center rounded-[7px] bg-field text-ink-2"><Icon name="chat" size={12} /></span>}
+            />
+          );
+        })}
         <button type="button" onClick={() => void startNewAgent()} disabled={busy || opening} data-testid="handoff-new-agent" className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-hover disabled:opacity-60">
           <span className="flex size-6 items-center justify-center rounded-[7px] bg-field text-ink-2"><Icon name="plus" size={12} /></span>
           <span className="min-w-0 flex-1">
@@ -453,19 +549,26 @@ export function HandOffDialog({ item, onClose, presets = HANDOFF_PRESETS }: { it
           </span>
           {opening ? <Spinner size={13} /> : <Icon name="chevronRight" size={13} className="shrink-0 text-ink-3" />}
         </button>
-        {agents.map((s) => (
-          <Target
-            key={`${s.machine_id}/${s.session_id}`}
-            on={typeof target === "object" && sameSession(target, s)}
-            badge={isLast(s) && <LastTime />}
-            onPick={() => setTarget(s)}
-            title={sessionTitle(s)}
-            sub={[machineWithHub(s.machine_id, machines), s.space_name].filter(Boolean).join(" › ")}
-            icon={<span className="flex size-6 items-center justify-center"><StatusMark state={stateOf(s)} /></span>}
-          />
-        ))}
+        {agents.map((s) => {
+          const choice: DialogTarget = { kind: "agent", session: s };
+          return (
+            <Target
+              key={`${s.machine_id}/${s.session_id}`}
+              on={target.kind === "agent" && sameSession(target.session, s)}
+              badge={isLast(choice) && <LastTime />}
+              onPick={() => setTarget(choice)}
+              title={sessionTitle(s)}
+              sub={[machineWithHub(s.machine_id, machines), s.space_name].filter(Boolean).join(" › ")}
+              icon={<span className="flex size-6 items-center justify-center"><StatusMark state={stateOf(s)} /></span>}
+            />
+          );
+        })}
       </div>
-      {last?.gone && <p className="mt-2 text-[12px] text-orange" data-testid="handoff-last-gone">{t("inbox-inboxdialogs.last_gone")}</p>}
+      {last?.gone && (
+        <p className="mt-2 text-[12px] text-orange" data-testid="handoff-last-gone">
+          {t(storedLast?.startsWith("conversation:") ? "inbox-inboxdialogs.last_conversation_gone" : "inbox-inboxdialogs.last_gone")}
+        </p>
+      )}
       {error && <p className={ERROR}>{error}</p>}
     </Dialog>
   );

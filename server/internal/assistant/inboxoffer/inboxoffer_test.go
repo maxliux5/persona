@@ -60,6 +60,7 @@ func (n *names) VisitTakingAgent()               { n.add("taking agent") }
 func (n *names) VisitReadOnly()                  { n.add("read only") }
 func (n *names) VisitConversation()              { n.add("conversation") }
 func (n *names) VisitArchived()                  { n.add("archived") }
+func (n *names) VisitReserved()                  { n.add("reserved") }
 func (n *names) VisitPreset(p inboxoffer.Preset) { p.Accept(n) }
 func (n *names) VisitConfirm()                   { n.add("confirm") }
 func (n *names) VisitEdit()                      { n.add("edit") }
@@ -87,12 +88,12 @@ func TestEveryClosedSetTellsEachValue(t *testing.T) {
 	inboxoffer.ReachLive().Accept(&n)
 	inboxoffer.ReachOffline().Accept(&n)
 	inboxoffer.ReachAway().Accept(&n)
-	for _, s := range []inboxoffer.Standing{inboxoffer.StandingAgent(), inboxoffer.StandingReadOnly(), inboxoffer.StandingConversation(), inboxoffer.StandingArchived()} {
+	for _, s := range []inboxoffer.Standing{inboxoffer.StandingAgent(), inboxoffer.StandingReadOnly(), inboxoffer.StandingConversation(), inboxoffer.StandingArchived(), inboxoffer.StandingReserved()} {
 		s.Accept(&n)
 	}
 	want := []string{"connector", "closed", "chat", "mail", "none", "open", "done", "no card", "reply card", "other card",
 		"free", "quarantined", "policy", "reply", "agent", "handoff", "conclusion", "todo", "other", "execute", "back",
-		"live", "offline", "away", "taking agent", "read only", "conversation", "archived"}
+		"live", "offline", "away", "taking agent", "read only", "conversation", "archived", "reserved"}
 	if !slices.Equal(n.got, want) {
 		t.Errorf("Accept told %q, want %q", n.got, want)
 	}
@@ -269,6 +270,41 @@ func TestPickNamesTheThreeAgentsThatTakeItAndChangedLast(t *testing.T) {
 	)
 	inboxoffer.Pick(candidates).Accept(&none)
 	targets.Accept(&none)
+	if len(none.named)+len(none.more) != 0 {
+		t.Errorf("no candidates named %v and counted %v", none.named, none.more)
+	}
+}
+
+func TestPickConversationsNamesTheThreeEligibleConversationsThatChangedLast(t *testing.T) {
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	when := func(minutes int) instant.Instant { return instant.At(base.Add(time.Duration(minutes) * time.Minute)) }
+	live, conv := inboxoffer.ReachLive(), inboxoffer.StandingConversation()
+	var unknown instant.Instant
+	list := []inboxoffer.Candidate{
+		inboxoffer.NewCandidate(inboxoffertest.Slot(0), live, conv, when(1)),
+		inboxoffer.NewCandidate(inboxoffertest.Slot(1), live, conv, when(5)),
+		inboxoffer.NewCandidate(inboxoffertest.Slot(2), live, inboxoffer.StandingAgent(), when(9)),
+		inboxoffer.NewCandidate(inboxoffertest.Slot(3), live, inboxoffer.StandingArchived(), when(9)),
+		inboxoffer.NewCandidate(inboxoffertest.Slot(4), live, inboxoffer.StandingReadOnly(), when(9)),
+		inboxoffer.NewCandidate(inboxoffertest.Slot(5), live, inboxoffer.StandingReserved(), when(9)),
+		inboxoffer.NewCandidate(inboxoffertest.Slot(6), inboxoffer.ReachAway(), conv, when(9)),
+		inboxoffer.NewCandidate(inboxoffertest.Slot(7), inboxoffer.ReachOffline(), conv, when(4)), // resting on online computer
+		inboxoffer.NewCandidate(inboxoffertest.Slot(8), live, conv, when(4)),                      // same instant as 7: after it
+		inboxoffer.NewCandidate(inboxoffertest.Slot(9), live, conv, unknown),
+	}
+	var p picked
+	inboxoffer.PickConversations(inboxoffer.NewCandidates(list)).Accept(&p)
+	if want := slots(1, 7, 8); !slices.Equal(p.named, want) {
+		t.Errorf("named %v, want %v", p.named, want)
+	}
+	if want := slots(0, 9); !slices.Equal(p.more, want) {
+		t.Errorf("more %v, want %v", p.more, want)
+	}
+	var (
+		none       picked
+		candidates inboxoffer.Candidates
+	)
+	inboxoffer.PickConversations(candidates).Accept(&none)
 	if len(none.named)+len(none.more) != 0 {
 		t.Errorf("no candidates named %v and counted %v", none.named, none.more)
 	}

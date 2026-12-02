@@ -23,8 +23,10 @@
   "target_main_sub": "发送到与 Persona 的主对话",
   "target_persona": "Persona（新对话）",
   "target_persona_sub": "与 Persona 开启一段新对话",
+  "target_existing_sub": "在已有的 Persona 对话中继续",
   "target_new_agent": "新建 Agent…",
   "target_new_agent_sub": "选择电脑、目录和模型",
   "last_time": "上次",
-  "last_gone": "上次处理此事项的 Agent 已结束，本次将默认交由主对话处理。"
+  "last_gone": "上次处理此事项的 Agent 已结束，本次将默认交由主对话处理。",
+  "last_conversation_gone": "上次处理此事项的对话已不可用，本次将默认交由主对话处理。"
 }

@@ -10,8 +10,10 @@ These cases pin what an Inbox item offers the user, as its manager decides it on
   policy's route for what it holds now. `expected.offers` is the item's `can_reply` and `can_draft`.
 - `suggestions.json`: `input` is a suggestion's `kind` and `handback`; `expected.offers.actions` is its card's buttons in
   order.
-- `handoff.json`: `input` is the request's language and each computer (its name, whether it is online, its sessions as
-  the apps get them); `expected.handoff` is the item page's `handoff`: the presets in that language, the three Agents
-  that can take it and changed last, and how many more can.
+- `handoff.json`: `input` is the request's language, optional `exclude` session IDs (such as main chat and background
+  supervisor), and each computer (its name, whether it is online, its sessions as the apps get them); `expected.handoff` is
+  the item page's `handoff`: the presets in that language, the three Agents that can take it and changed last (`targets` and
+  `more`), and the three existing non-main Persona conversations that can take it and changed last (`conversations` and
+  `more_conversations`).
 
 An older manager sends none of these fields; a client then keeps its own rule.

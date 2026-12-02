@@ -66,4 +66,11 @@ func TestInboxOffersAbsentReadAsUnknown(t *testing.T) {
 	if out, _ := json.Marshal(o); string(out) != `{}` {
 		t.Errorf("unknown offers write %s, want nothing", out)
 	}
+	var h InboxHandoffOffers
+	if err := json.Unmarshal([]byte(`{"presets":[],"targets":[],"more":0}`), &h); err != nil {
+		t.Fatal(err)
+	}
+	if h.Conversations != nil || h.MoreConversations != 0 {
+		t.Errorf("pre-#20431 handoff offers read as %+v, want nil Conversations and 0 MoreConversations", h)
+	}
 }

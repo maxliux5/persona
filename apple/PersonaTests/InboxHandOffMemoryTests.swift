@@ -18,6 +18,7 @@ struct InboxHandOffMemoryTests {
             var target: String?
             var last_time: Bool
             var gone: Bool
+            var needs_conversation: Bool?
         }
         struct Recency: Decodable {
             var remember: [[String]]
@@ -56,6 +57,7 @@ struct InboxHandOffMemoryTests {
 
     @Test func resolvingFollowsTheSharedCases() throws {
         for c in try Self.fixture().resolve {
+            if c.needs_conversation == true { continue } // existing-conversation target not yet on Apple (#20431)
             let r = InboxHandOffMemory.resolve(c.remembered) { c.listed.contains($0.path) }
             #expect(r?.target.stored == c.target, "\(c.name)")
             #expect((r?.lastTime ?? false) == c.last_time, "\(c.name)")

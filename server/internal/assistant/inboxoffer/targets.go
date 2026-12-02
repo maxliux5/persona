@@ -33,12 +33,19 @@ func NewCandidate(at slot.Slot, reach Reach, standing Standing, active instant.I
 	return Candidate{at: at, reach: reach, standing: standing, active: active}
 }
 
-// takes says whether a hand-off can go to c now: an Agent that takes messages, live on a computer that is online.
+// takes says whether a hand-off can go to c as an Agent now: an Agent that takes messages, live on a computer that is
+// online.
 func (c Candidate) takes() bool {
 	return c.reach == ReachLive() && c.standing == StandingAgent()
 }
 
-// Candidates are the sessions a hand-off might go to, in the adapter's order (the tie-break between Agents that last
+// takesConversation says whether a hand-off can go to c as an existing Persona conversation now: an eligible assistant
+// conversation on a computer that is online (a resting conversation resumes when a message arrives).
+func (c Candidate) takesConversation() bool {
+	return (c.reach == ReachLive() || c.reach == ReachOffline()) && c.standing == StandingConversation()
+}
+
+// Candidates are the sessions a hand-off might go to, in the adapter's order (the tie-break between sessions that last
 // changed at the same instant). The zero Candidates is none.
 type Candidates struct{ candidates []Candidate }
 
@@ -52,22 +59,22 @@ func NewCandidates(list []Candidate) Candidates {
 	return Candidates{candidates: slices.Clone(list)}
 }
 
-// Targets are the Agents a hand-off can go to: the few named, newest first, and the rest it can also go to.
-// The zero Targets is none named and none more; only Pick makes others.
+// Targets are the sessions a hand-off can go to: the few named, newest first, and the rest it can also go to.
+// The zero Targets is none named and none more; only Pick and PickConversations make others.
 type Targets struct {
 	named []slot.Slot
 	more  []slot.Slot
 }
 
-// TargetsVisitor is told the Agents a hand-off can go to.
+// TargetsVisitor is told the sessions a hand-off can go to.
 type TargetsVisitor interface {
-	// VisitTarget is one Agent named, newest first.
+	// VisitTarget is one session named, newest first.
 	VisitTarget(at slot.Slot)
-	// VisitMore is one more Agent that can take it, not named.
+	// VisitMore is one more session that can take it, not named.
 	VisitMore(at slot.Slot)
 }
 
-// Accept tells v the Agents named, newest first, then the others that can take it.
+// Accept tells v the sessions named, newest first, then the others that can take it.
 func (t Targets) Accept(v TargetsVisitor) {
 	for _, at := range t.named {
 		v.VisitTarget(at)
@@ -77,14 +84,26 @@ func (t Targets) Accept(v TargetsVisitor) {
 	}
 }
 
-// Pick chooses where a hand-off can go: of the candidates that take it now (an Agent that takes messages, live on a
-// computer that is online; never an assistant conversation, an archived session or one that takes no message), the
-// three that changed last are named, newest first, the rest counted. Agents that changed at the same instant keep the
-// candidates' order.
+// Pick chooses where a hand-off can go as an Agent: of the candidates that take it now (an Agent that takes messages,
+// live on a computer that is online; never an assistant conversation, an archived session or one that takes no
+// message), the three that changed last are named, newest first, the rest counted. Agents that changed at the same
+// instant keep the candidates' order.
 func Pick(candidates Candidates) Targets {
+	return pickStanding(candidates, StandingAgent())
+}
+
+// PickConversations chooses which existing Persona conversations a hand-off can go to: of the eligible assistant
+// conversations on a computer that is online (never the main chat, background supervisor, internal inbox-handling
+// chat, archived session or one that takes no message), the three that changed last are named, newest first, the rest
+// counted. Conversations that changed at the same instant keep the candidates' order.
+func PickConversations(candidates Candidates) Targets {
+	return pickStanding(candidates, StandingConversation())
+}
+
+func pickStanding(candidates Candidates, want Standing) Targets {
 	var taking []Candidate
 	for _, c := range candidates.candidates {
-		if c.takes() {
+		if want == StandingConversation() && c.takesConversation() || want == StandingAgent() && c.takes() {
 			taking = append(taking, c)
 		}
 	}

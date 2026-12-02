@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"slices"
@@ -205,5 +206,70 @@ func TestInboxItemPageCarriesHandoffOffers(t *testing.T) {
 	}
 	if _, ok := get("en", roleExtension); ok {
 		t.Error("an extension reading the item learned the user's Agents")
+	}
+}
+
+func TestInboxItemPageCarriesHandoffConversations(t *testing.T) {
+	ctx := context.Background()
+	h := newInboxHub(t)
+	d := newFleetDevs()
+	d.add("studio", "Studio")
+	d.add("laptop", "Laptop").away = true
+	now := time.Now().UTC().Truncate(time.Second)
+	asstDir := "/home/u/.persona/assistant"
+	d.setSessions("studio", []proto.Session{
+		{SessionID: "main_chat", Title: "Persona", Cwd: asstDir, Status: proto.StatusIdle, UpdatedAt: now.Add(5 * time.Minute)},
+		{SessionID: "bg_sup", Title: "Background", Cwd: asstDir, Status: proto.StatusIdle, UpdatedAt: now.Add(4 * time.Minute)},
+		{SessionID: "inbox_chat", Title: "Inbox", Cwd: asstDir, Status: proto.StatusWorking, UpdatedAt: now.Add(3 * time.Minute)},
+		{SessionID: "arch_chat", Title: "Archived", Cwd: asstDir, Status: proto.StatusIdle, UpdatedAt: now.Add(2 * time.Minute)},
+		{SessionID: "health_chat", Title: "Health", Cwd: "/home/u/.persona/health", Status: proto.StatusIdle, UpdatedAt: now.Add(time.Minute)},
+		{SessionID: "conv_1", Title: "Release ops", Cwd: asstDir, Status: proto.StatusWorking, UpdatedAt: now.Add(-2 * time.Minute)},
+		{SessionID: "conv_2", Title: "Q4 planning", Cwd: asstDir, Status: proto.StatusOffline, UpdatedAt: now},
+		{SessionID: "conv_3", Title: "Design review", Cwd: asstDir, Status: proto.StatusIdle, UpdatedAt: now.Add(-time.Minute)},
+		{SessionID: "conv_4", Title: "Older topic", Cwd: asstDir, Status: proto.StatusOffline, UpdatedAt: now.Add(-3 * time.Minute)},
+		{SessionID: "agent_1", Title: "Fix login", Cwd: "/work/app", Status: proto.StatusWorking, UpdatedAt: now},
+	})
+	d.setSessions("laptop", []proto.Session{
+		{SessionID: "away_conv", Title: "Away chat", Cwd: asstDir, Status: proto.StatusIdle, UpdatedAt: now.Add(10 * time.Minute)},
+	})
+	h.devs = d
+	setSettings(t, h.Service, func(v *Settings) {
+		v.MachineID = "studio"
+		v.Main = "main_chat"
+		v.BackgroundSupervisor = "bg_sup"
+	})
+	h.originSet(ctx, "studio", "inbox_chat", OriginInbox, "lark:f1:1", "")
+	if _, err := h.setArchived(ctx, "studio", "arch_chat", true, titleByUser); err != nil {
+		t.Fatal(err)
+	}
+	it := &InboxItem{ID: "lark:f1:1", Source: "lark", Kind: KindDM, Last: "1", Title: "Alice", UpdatedAt: now,
+		Lark: &InboxLark{FeedID: "f1"}}
+	h.inbox.mu.Lock()
+	h.inbox.items[it.ID] = it
+	h.inbox.mu.Unlock()
+
+	req := httptest.NewRequest("GET", "/api/v1/inbox/"+it.ID, nil)
+	req.Header.Set("Accept-Language", "en")
+	w := httptest.NewRecorder()
+	h.routes().ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("GET the item: %d %s", w.Code, w.Body)
+	}
+	var out struct {
+		Handoff *assistantwire.InboxHandoffOffers `json:"handoff"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Handoff == nil {
+		t.Fatal("missing handoff offers")
+	}
+	var got []string
+	for _, c := range out.Handoff.Conversations {
+		got = append(got, string(c.MachineID)+"/"+string(c.SessionID)+" "+c.Title)
+	}
+	want := []string{"studio/conv_2 Q4 planning", "studio/conv_3 Design review", "studio/conv_1 Release ops"}
+	if !slices.Equal(got, want) || out.Handoff.MoreConversations != 1 {
+		t.Errorf("conversations %q more_conversations %d, want %q and 1 more", got, out.Handoff.MoreConversations, want)
 	}
 }

@@ -144,15 +144,30 @@ func (w *actionWriter) VisitInstruct() {
 
 func (w *actionWriter) add(a assistantwire.InboxSuggestionAction) { w.actions = append(w.actions, a) }
 
-// Handoff is how an item can be handed off, as it is read from the computers' sessions: tell it each computer, then
-// ask for Offers. The zero Handoff knows no computer.
-type Handoff struct{ records []target }
+// Handoff is how an item can be handed off, as it is read from the computers' sessions: tell it any excluded
+// conversation ids and each computer, then ask for Offers. The zero Handoff knows no computer.
+type Handoff struct {
+	records  []target
+	excluded map[string]bool
+}
 
 // target is one session as the apps get it, on a computer named machine that is online when online.
 type target struct {
 	session proto.Session
 	machine string
 	online  bool
+}
+
+// Exclude marks an assistant conversation id that is not offered as an existing conversation (the main chat, the
+// background supervisor, guest conversations). An empty id is ignored.
+func (h *Handoff) Exclude(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	if h.excluded == nil {
+		h.excluded = map[string]bool{}
+	}
+	h.excluded[sessionID] = true
 }
 
 // Computer adds a computer named name (its id when it has none), online now when online, and its sessions as the apps
@@ -164,7 +179,7 @@ func (h *Handoff) Computer(name string, online bool, sessions []proto.Session) {
 }
 
 // Offers is how the item can be handed off: the one-tap asks in lang (a supported code; any other reads as the default
-// language) and the Agents that can take it.
+// language), the Agents that can take it, and the existing Persona conversations that can take it.
 func (h *Handoff) Offers(lang string) assistantwire.InboxHandoffOffers {
 	p := presetWriter{lang: i18n.Lang(lang)}
 	inboxoffer.NewMenu().Accept(&p)
@@ -175,11 +190,20 @@ func (h *Handoff) Offers(lang string) assistantwire.InboxHandoffOffers {
 	candidates := make([]inboxoffer.Candidate, len(records))
 	for i := range records {
 		r := &records[i]
-		candidates[i] = inboxoffer.NewCandidate(slot.NewSlot(i), r.reach(), r.standing(), activeOf(r.session.UpdatedAt))
+		candidates[i] = inboxoffer.NewCandidate(slot.NewSlot(i), r.reach(), r.standing(h.excluded), activeOf(r.session.UpdatedAt))
 	}
+	all := inboxoffer.NewCandidates(candidates)
 	t := targetWriter{records: records, targets: []assistantwire.InboxHandoffAgent{}}
-	inboxoffer.Pick(inboxoffer.NewCandidates(candidates)).Accept(&t)
-	return assistantwire.InboxHandoffOffers{Presets: p.presets, Targets: t.targets, More: t.more}
+	inboxoffer.Pick(all).Accept(&t)
+	c := conversationWriter{records: records, conversations: []assistantwire.InboxHandoffConversation{}}
+	inboxoffer.PickConversations(all).Accept(&c)
+	return assistantwire.InboxHandoffOffers{
+		Presets:           p.presets,
+		Targets:           t.targets,
+		More:              t.more,
+		Conversations:     c.conversations,
+		MoreConversations: c.more,
+	}
 }
 
 // reach: a session the manager has no unified state for yet reads its node's status.
@@ -196,12 +220,18 @@ func (r *target) reach() inboxoffer.Reach {
 
 // standing: a session whose node says what it can do takes messages when it says send; one that says nothing does
 // unless a runtime lists it (a node's own rows can do everything, as before capabilities).
-func (r *target) standing() inboxoffer.Standing {
+func (r *target) standing(excluded map[string]bool) inboxoffer.Standing {
 	s := &r.session
 	switch {
 	case s.Archived || s.IsDeleted():
 		return inboxoffer.StandingArchived()
 	case s.Assistant:
+		switch {
+		case excluded[s.SessionID], s.Origin == "inbox", s.Origin == "meeting", s.Space != "":
+			return inboxoffer.StandingReserved()
+		case s.Capabilities != nil && !s.Capabilities.Send:
+			return inboxoffer.StandingReadOnly()
+		}
 		return inboxoffer.StandingConversation()
 	case s.Capabilities != nil && !s.Capabilities.Send, s.Capabilities == nil && s.SourceKind != "":
 		return inboxoffer.StandingReadOnly()
@@ -262,3 +292,23 @@ func (w *targetWriter) VisitTarget(at slot.Slot) {
 }
 
 func (w *targetWriter) VisitMore(slot.Slot) { w.more++ }
+
+// conversationWriter writes the existing Persona conversations PickConversations chose from records.
+type conversationWriter struct {
+	records       []target
+	conversations []assistantwire.InboxHandoffConversation
+	more          int
+}
+
+func (w *conversationWriter) VisitTarget(at slot.Slot) {
+	r := &w.records[at.Wire()]
+	s := &r.session
+	w.conversations = append(w.conversations, assistantwire.InboxHandoffConversation{
+		MachineID: wireids.MachineID(s.MachineID),
+		SessionID: wireids.SessionID(s.SessionID),
+		Title:     strings.TrimSpace(s.Title),
+		ActiveAt:  s.UpdatedAt.UTC(),
+	})
+}
+
+func (w *conversationWriter) VisitMore(slot.Slot) { w.more++ }

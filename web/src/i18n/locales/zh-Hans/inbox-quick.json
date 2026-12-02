@@ -6,6 +6,8 @@
   "with_key": "{label}（{key}）",
   "target_main": "主对话",
   "target_new": "新对话",
+  "conversation": "对话",
+  "more_conversations": "更多对话…",
   "agent": "Agent",
   "more_agents": "更多…",
   "target_label": "交给谁：{target}",

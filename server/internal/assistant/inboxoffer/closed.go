@@ -309,23 +309,28 @@ func (r Reach) Accept(v ReachVisitor) {
 	}
 }
 
-// Standing is what a session is to a hand-off: an Agent that takes messages, an Agent that takes none (a stopped
-// runtime's, read only), an assistant conversation (the main chat and its kin are reached another way), or a session
-// archived or deleted. The zero Standing is no standing; only its constructors make one, and every method raises a
-// defect on it.
+// Standing is what a session is to a hand-off: an Agent that takes messages, an Agent or conversation that takes none
+// (a stopped runtime's, read only), an existing Persona conversation that can take a hand-off, a reserved assistant
+// conversation (the main chat, the background supervisor, an internal inbox-handling chat, a guest chat, a meeting
+// room or another space), or a session archived or deleted. The zero Standing is no standing; only its constructors
+// make one, and every method raises a defect on it.
 type Standing struct{ standing uint8 }
 
 // StandingAgent is an Agent that takes messages.
 func StandingAgent() Standing { return Standing{standing: 1} }
 
-// StandingReadOnly is an Agent that takes no message.
+// StandingReadOnly is a session that takes no message.
 func StandingReadOnly() Standing { return Standing{standing: 2} }
 
-// StandingConversation is one of the assistant's conversations.
+// StandingConversation is an existing Persona conversation that can take a hand-off.
 func StandingConversation() Standing { return Standing{standing: 3} }
 
 // StandingArchived is a session archived or deleted.
 func StandingArchived() Standing { return Standing{standing: 4} }
+
+// StandingReserved is an assistant conversation not offered as an existing conversation (main chat, background
+// supervisor, internal inbox-handling chat, guest chat, meeting room or another space).
+func StandingReserved() Standing { return Standing{standing: 5} }
 
 // StandingVisitor is told which standing it is.
 type StandingVisitor interface {
@@ -333,6 +338,7 @@ type StandingVisitor interface {
 	VisitReadOnly()
 	VisitConversation()
 	VisitArchived()
+	VisitReserved()
 }
 
 // Accept tells v which standing it is; the zero Standing is a defect.
@@ -346,6 +352,8 @@ func (s Standing) Accept(v StandingVisitor) {
 		v.VisitConversation()
 	case 4:
 		v.VisitArchived()
+	case 5:
+		v.VisitReserved()
 	default:
 		defect.Raise("inboxoffer.Standing.Accept", "the zero Standing")
 	}

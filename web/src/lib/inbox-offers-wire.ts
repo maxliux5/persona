@@ -99,6 +99,20 @@ export interface InboxHandoffAgent {
 }
 
 /**
+ * An existing non-main Persona conversation the item can be handed to now: an assistant conversation of the item's
+ * manager, not archived or deleted, on a computer that is online, taking messages, and not the main chat, background
+ * supervisor, internal inbox-handling chat, guest chat, meeting room, or another space.
+ */
+export interface InboxHandoffConversation {
+  machine_id: MachineID;
+  session_id: SessionID;
+  /** The conversation's title; empty when untitled. */
+  title: string;
+  /** When the conversation last changed (the session's updated_at): the order, newest first. */
+  active_at: string;
+}
+
+/**
  * Where and how the item can be handed off, on GET /api/v1/inbox/{id} for the user's own devices.
  */
 export interface InboxHandoffOffers {
@@ -108,4 +122,14 @@ export interface InboxHandoffOffers {
   targets: InboxHandoffAgent[];
   /** How many more Agents can take it beyond targets. */
   more: number;
+  /**
+   * The three existing Persona conversations that can take it and changed last, newest first. Absent from managers
+   * before #20431.
+   */
+  conversations?: InboxHandoffConversation[];
+  /**
+   * How many more existing Persona conversations can take it beyond conversations. Absent when zero or from managers
+   * before #20431.
+   */
+  more_conversations?: number;
 }

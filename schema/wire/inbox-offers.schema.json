@@ -75,6 +75,17 @@
         "active_at": { "type": "string", "format": "date-time", "description": "When the Agent last changed (the session's updated_at): the order, newest first." }
       }
     },
+    "InboxHandoffConversation": {
+      "description": "An existing non-main Persona conversation the item can be handed to now: an assistant conversation of the item's manager, not archived or deleted, on a computer that is online, taking messages, and not the main chat, background supervisor, internal inbox-handling chat, guest chat, meeting room, or another space.",
+      "type": "object",
+      "required": ["machine_id", "session_id", "title", "active_at"],
+      "properties": {
+        "machine_id": { "type": "string", "x-id": "MachineID" },
+        "session_id": { "type": "string", "x-id": "SessionID" },
+        "title": { "type": "string", "description": "The conversation's title; empty when untitled." },
+        "active_at": { "type": "string", "format": "date-time", "description": "When the conversation last changed (the session's updated_at): the order, newest first." }
+      }
+    },
     "InboxHandoffOffers": {
       "description": "Where and how the item can be handed off, on GET /api/v1/inbox/{id} for the user's own devices.",
       "type": "object",
@@ -91,7 +102,19 @@
           "items": { "$ref": "#/$defs/InboxHandoffAgent" },
           "description": "The three Agents that can take it and changed last, newest first."
         },
-        "more": { "type": "integer", "minimum": 0, "description": "How many more Agents can take it beyond targets." }
+        "more": { "type": "integer", "minimum": 0, "description": "How many more Agents can take it beyond targets." },
+        "conversations": {
+          "type": "array",
+          "maxItems": 3,
+          "x-go-pointer": true,
+          "items": { "$ref": "#/$defs/InboxHandoffConversation" },
+          "description": "The three existing Persona conversations that can take it and changed last, newest first. Absent from managers before #20431."
+        },
+        "more_conversations": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many more existing Persona conversations can take it beyond conversations. Absent when zero or from managers before #20431."
+        }
       }
     }
   }

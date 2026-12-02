@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/inbox/handoff_memory.json";
-import { forgetHandOffs, handOffEntries, handOffSourceKey, HANDOFF_MEMORY_LIMIT, recallHandOff, rememberHandOff, resolveHandOff } from "./handoff-memory";
+import { conversationTarget, forgetHandOffs, handOffEntries, handOffSourceKey, HANDOFF_MEMORY_LIMIT, recallHandOff, rememberHandOff, resolveHandOff } from "./handoff-memory";
 
 /** A scratch Storage. */
 function memoryStore(): Storage {
@@ -35,6 +35,14 @@ describe("Hand to AI memory per source (#2121, spec/fixtures/inbox/handoff_memor
       expect(r?.gone ?? false).toBe(c.gone);
     });
   }
+
+  it("keeps agent and conversation availability separate when given both checks", () => {
+    const conv = conversationTarget("macbook", "c1");
+    expect(conv).toBe("conversation:macbook/c1");
+    expect(resolveHandOff(conv, () => true, () => false)).toEqual({ target: "main", lastTime: false, gone: true });
+    expect(resolveHandOff(conv, () => false, (p) => p === "macbook/c1")).toEqual({ target: conv, lastTime: true, gone: false });
+    expect(resolveHandOff("agent:macbook/c1", () => false, () => true)).toEqual({ target: "main", lastTime: false, gone: true });
+  });
 
   it("keeps one entry per source, latest first", () => {
     const store = memoryStore();

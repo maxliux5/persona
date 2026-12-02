@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"cmp"
+	"context"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxoffer/inboxofferadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -67,15 +68,24 @@ func suggestionOffers(g *InboxSuggestion) assistantwire.InboxSuggestionOffers {
 	return inboxofferadapt.Suggestion(g.Kind, g.Handback)
 }
 
-// inboxHandoffOffers are GET /api/v1/inbox/{id}'s handoff for the user's own devices: the one-tap asks in lang, and the
-// Agents on the computers online now that can take the item (the three that changed last, and how many more).
-func (s *Service) inboxHandoffOffers(lang i18n.Lang) *assistantwire.InboxHandoffOffers {
+// inboxHandoffOffers are GET /api/v1/inbox/{id}'s handoff for the user's own devices: the one-tap asks in lang, the
+// Agents on the computers online now that can take the item, and the existing non-main Persona conversations of this
+// manager that can take it (the three that changed last of each, and how many more).
+func (s *Service) inboxHandoffOffers(ctx context.Context, lang i18n.Lang) *assistantwire.InboxHandoffOffers {
 	var h inboxofferadapt.Handoff
+	cfg := s.settings(ctx)
+	h.Exclude(cfg.Main)
+	h.Exclude(cfg.BackgroundSupervisor)
 	if s.devs != nil {
 		for _, d := range s.devs.List() {
 			var sessions []proto.Session
-			if d.Online { // an offline computer's Agents cannot take it: its list is not decorated for nothing
+			if d.Online { // an offline computer's sessions cannot take it: its list is not decorated for nothing
 				sessions = s.decorated(d.ID)
+				for i := range sessions {
+					if sessions[i].Assistant && (s.isGuest(ctx, d.ID, sessions[i].SessionID) || spaceOf(sessions[i]) != "") {
+						h.Exclude(sessions[i].SessionID)
+					}
+				}
 			}
 			h.Computer(cmp.Or(d.Name, d.ID), d.Online, sessions)
 		}

@@ -12,7 +12,8 @@
             {"id": "handle", "title": "Handle it", "ask": "Handle it for me, but ask before replying"}
           ],
           "targets": [],
-          "more": 0
+          "more": 0,
+          "conversations": []
         }
       }
     },
@@ -27,7 +28,8 @@
             {"id": "handle", "title": "帮我处理", "ask": "直接帮我处理，回复前先问我"}
           ],
           "targets": [],
-          "more": 0
+          "more": 0,
+          "conversations": []
         }
       }
     },
@@ -42,7 +44,8 @@
             {"id": "handle", "title": "代わりに対応", "ask": "代わりに対応してください。返信前に確認してください"}
           ],
           "targets": [],
-          "more": 0
+          "more": 0,
+          "conversations": []
         }
       }
     },
@@ -50,6 +53,7 @@
       "name": "newest_three_agents_that_take_it",
       "input": {
         "lang": "en",
+        "exclude": ["conversation"],
         "computers": [
           {
             "name": "Studio",
@@ -88,7 +92,62 @@
             {"machine_id": "machine_a", "session_id": "agent_2", "title": "Docs", "machine": "Studio", "active_at": "2026-01-02T03:05:05Z"},
             {"machine_id": "machine_a", "session_id": "agent_1", "title": "Fix login", "machine": "Studio", "active_at": "2026-01-02T03:04:05Z"}
           ],
-          "more": 2
+          "more": 2,
+          "conversations": []
+        }
+      }
+    },
+    {
+      "name": "newest_three_conversations_that_take_it",
+      "input": {
+        "lang": "en",
+        "exclude": ["main_chat", "bg_sup"],
+        "computers": [
+          {
+            "name": "Studio",
+            "online": true,
+            "sessions": [
+              {"machine_id": "machine_a", "session_id": "main_chat", "title": "Persona", "cwd": "/work/assistant", "assistant": true, "state": "idle", "status": "idle", "updated_at": "2026-01-02T03:20:05Z"},
+              {"machine_id": "machine_a", "session_id": "bg_sup", "title": "Background", "cwd": "/work/assistant", "assistant": true, "state": "idle", "status": "idle", "updated_at": "2026-01-02T03:19:05Z"},
+              {"machine_id": "machine_a", "session_id": "inbox_twin", "title": "Inbox handling", "cwd": "/work/assistant", "assistant": true, "origin": "inbox", "state": "working", "status": "working", "updated_at": "2026-01-02T03:18:05Z"},
+              {"machine_id": "machine_a", "session_id": "meeting_room", "title": "Meeting room", "cwd": "/work/assistant", "assistant": true, "origin": "meeting", "state": "idle", "status": "idle", "updated_at": "2026-01-02T03:17:30Z"},
+              {"machine_id": "machine_a", "session_id": "health_chat", "title": "Health notes", "cwd": "/work/health", "assistant": true, "space": "health", "state": "idle", "status": "idle", "updated_at": "2026-01-02T03:17:05Z"},
+              {"machine_id": "machine_a", "session_id": "arch_chat", "title": "Archived chat", "cwd": "/work/assistant", "assistant": true, "archived": true, "state": "idle", "status": "idle", "updated_at": "2026-01-02T03:16:05Z"},
+              {"machine_id": "machine_a", "session_id": "ro_chat", "title": "Read only chat", "cwd": "/work/assistant", "assistant": true, "state": "idle", "status": "idle", "capabilities": {"read": true, "send": false, "interrupt": false, "approve": false, "terminal": false, "attach": false}, "updated_at": "2026-01-02T03:15:05Z"},
+              {"machine_id": "machine_a", "session_id": "conv_1", "title": "Release ops", "cwd": "/work/assistant", "assistant": true, "state": "working", "status": "working", "updated_at": "2026-01-02T03:04:05Z"},
+              {"machine_id": "machine_a", "session_id": "conv_2", "title": "  Q4 planning  ", "cwd": "/work/assistant", "assistant": true, "state": "offline", "status": "offline", "updated_at": "2026-01-02T03:06:05Z"},
+              {"machine_id": "machine_a", "session_id": "conv_3", "title": "", "cwd": "/work/assistant", "assistant": true, "state": "idle", "status": "idle", "updated_at": "2026-01-02T03:05:05Z"},
+              {"machine_id": "machine_a", "session_id": "conv_4", "title": "Design notes", "cwd": "/work/assistant", "assistant": true, "state": "idle", "status": "idle", "updated_at": "2026-01-02T03:03:05Z"},
+              {"machine_id": "machine_a", "session_id": "conv_5", "title": "Older chat", "cwd": "/work/assistant", "assistant": true, "state": "offline", "status": "offline", "updated_at": "2026-01-01T00:00:00Z"},
+              {"machine_id": "machine_a", "session_id": "agent_1", "title": "Fix login", "cwd": "/work/app", "state": "working", "status": "working", "updated_at": "2026-01-02T03:07:05Z"}
+            ]
+          },
+          {
+            "name": "Laptop",
+            "online": false,
+            "sessions": [
+              {"machine_id": "machine_b", "session_id": "away_chat", "title": "Offline computer chat", "cwd": "/work/assistant", "assistant": true, "state": "idle", "status": "idle", "updated_at": "2026-01-02T03:25:05Z"}
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "handoff": {
+          "presets": [
+            {"id": "summarize", "title": "Summarize & suggest reply", "ask": "Summarize it, tell me what to do, and suggest a reply"},
+            {"id": "background", "title": "Look into it", "ask": "Look into the background, then tell me"},
+            {"id": "handle", "title": "Handle it", "ask": "Handle it for me, but ask before replying"}
+          ],
+          "targets": [
+            {"machine_id": "machine_a", "session_id": "agent_1", "title": "Fix login", "machine": "Studio", "active_at": "2026-01-02T03:07:05Z"}
+          ],
+          "more": 0,
+          "conversations": [
+            {"machine_id": "machine_a", "session_id": "conv_2", "title": "Q4 planning", "active_at": "2026-01-02T03:06:05Z"},
+            {"machine_id": "machine_a", "session_id": "conv_3", "title": "", "active_at": "2026-01-02T03:05:05Z"},
+            {"machine_id": "machine_a", "session_id": "conv_1", "title": "Release ops", "active_at": "2026-01-02T03:04:05Z"}
+          ],
+          "more_conversations": 2
         }
       }
     },
@@ -118,7 +177,8 @@
             {"machine_id": "machine_c", "session_id": "session_1", "title": "First", "machine": "machine_c", "active_at": "2026-01-02T03:04:05Z"},
             {"machine_id": "machine_c", "session_id": "session_2", "title": "", "machine": "machine_c", "active_at": "2026-01-02T03:04:05Z"}
           ],
-          "more": 0
+          "more": 0,
+          "conversations": []
         }
       }
     }

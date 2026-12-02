@@ -92,9 +92,10 @@ Hand to AI remembers, per source, the target an item was last handed to (#2121; 
 
 - `keys`: the source key is the item's `source`, `|`, and the most specific non-empty mute option, in the order `repo`, `chat`, `sender` (`tag:value`). An item without one has no key and no memory.
 - `resolve`: a remembered target is preselected and marked Last time.
-  - A remembered Agent that is no longer listed resolves to the main chat, with `gone` set so the app says so once.
+  - A remembered Agent or existing Persona conversation that is no longer listed resolves to the main chat, with `gone` set so the app says so once.
   - Nothing remembered, or an unreadable value, gives `null`: the platform's own default.
   - Cases with `needs_new_chat` apply only where New Chat is a target.
+  - Cases with `needs_conversation` apply only where existing Persona conversations are targets (#20431).
 - `recency`: one entry per source, latest first, at most `limit` sources.
 
 ## Following up: state words, row line, timeline, showcase (#6611)

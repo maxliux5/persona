@@ -3,7 +3,7 @@
 // goes back to its field), View sends it at once, a failure waits for Retry, and the pointer on the toast holds the time.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
-import { agentChoices, handOffPresets, HandOffQueue, startTarget, type AgentChoice, type HandOffJob } from "./inbox-handoff";
+import { agentChoices, conversationChoices, handOffMenuSections, handOffPresets, HandOffQueue, startTarget, type AgentChoice, type ConversationChoice, type HandOffJob } from "./inbox-handoff";
 import type { InboxHandoffOffers } from "./inbox-offers-wire";
 import { machineID, sessionID } from "./ids-wire";
 import { canDraft } from "./inbox-page";
@@ -16,6 +16,8 @@ const hubPresets: InboxHandoffOffers["presets"] = [
 ];
 const agent = (n: number): AgentChoice => ({ machine_id: "m1", session_id: `s${n}`, title: `Agent ${n}`, machine: "Laptop" });
 const hubAgent = (n: number) => ({ machine_id: machineID("m1"), session_id: sessionID(`s${n}`), title: `Agent ${n}`, machine: "Laptop", active_at: "2026-12-01T00:00:00Z" });
+const conv = (n: number): ConversationChoice => ({ machine_id: "m1", session_id: `c${n}`, title: `Chat ${n}` });
+const hubConv = (n: number) => ({ machine_id: machineID("m1"), session_id: sessionID(`c${n}`), title: `Chat ${n}`, active_at: "2026-12-01T00:00:00Z" });
 
 describe("what an item offers", () => {
   it("takes the manager's asks in its order, else this client's own words", () => {
@@ -36,16 +38,52 @@ describe("what an item offers", () => {
     expect(agentChoices(undefined, own)).toEqual({ first: own.slice(0, 3), more: own.slice(3) });
   });
 
+  it("offers the manager's conversations, and the others this client lists under More chats… only when the manager counts more", () => {
+    const own = [1, 2, 3, 4, 5].map(conv);
+    expect(conversationChoices({ conversations: [hubConv(4), hubConv(2)] }, own)).toEqual({ first: [conv(4), conv(2)], more: [] });
+    expect(conversationChoices({ conversations: [], more_conversations: 0 }, own)).toEqual({ first: [], more: [] });
+    expect(conversationChoices({ conversations: [hubConv(4), hubConv(2)], more_conversations: 2 }, own).more).toEqual([conv(1), conv(3), conv(5)]);
+    // an older hub (no conversations field): this client's own, three, then the rest
+    expect(conversationChoices(undefined, own)).toEqual({ first: own.slice(0, 3), more: own.slice(3) });
+    expect(conversationChoices({}, own)).toEqual({ first: own.slice(0, 3), more: own.slice(3) });
+  });
+
+  it("keeps the target menu to at most 7 top-level items for every mix of conversations and Agents (#13396)", () => {
+    for (let c = 0; c <= 6; c++) {
+      for (let a = 0; a <= 6; a++) {
+        const convs = Array.from({ length: c }, (_, i) => conv(i + 1));
+        const agents = Array.from({ length: a }, (_, i) => agent(i + 1));
+        const packed = handOffMenuSections(
+          { first: convs.slice(0, 3), more: convs.slice(3) },
+          { first: agents.slice(0, 3), more: agents.slice(3) },
+        );
+        const topCount = 3
+          + packed.conversations.top.length + (packed.conversations.overflow.length ? 1 : 0)
+          + packed.agents.top.length + (packed.agents.overflow.length ? 1 : 0);
+        expect(topCount).toBeLessThanOrEqual(7);
+        expect([...packed.conversations.top, ...packed.conversations.overflow]).toEqual(convs);
+        expect([...packed.agents.top, ...packed.agents.overflow]).toEqual(agents);
+      }
+    }
+  });
+
   it("starts where this source went last time while it is offered, else the main chat", () => {
     const agents = [agent(1), agent(2)];
-    expect(startTarget(null, agents)).toEqual({ target: { kind: "main" }, resolved: null });
-    expect(startTarget("new", agents).target).toEqual({ kind: "new" });
-    const back = startTarget("agent:m1/s2", agents);
+    const convs = [conv(1), conv(2)];
+    expect(startTarget(null, agents, convs)).toEqual({ target: { kind: "main" }, resolved: null });
+    expect(startTarget("new", agents, convs).target).toEqual({ kind: "new" });
+    const back = startTarget("agent:m1/s2", agents, convs);
     expect(back.target).toEqual({ kind: "agent", ...agent(2) });
     expect(back.resolved).toEqual({ target: "agent:m1/s2", lastTime: true, gone: false });
-    const gone = startTarget("agent:m1/s9", agents);
+    const gone = startTarget("agent:m1/s9", agents, convs);
     expect(gone.target).toEqual({ kind: "main" });
     expect(gone.resolved?.gone).toBe(true);
+    const convBack = startTarget("conversation:m1/c2", agents, convs);
+    expect(convBack.target).toEqual({ kind: "conversation", ...conv(2) });
+    expect(convBack.resolved).toEqual({ target: "conversation:m1/c2", lastTime: true, gone: false });
+    const convGone = startTarget("conversation:m1/c9", agents, convs);
+    expect(convGone.target).toEqual({ kind: "main" });
+    expect(convGone.resolved?.gone).toBe(true);
   });
 
   it("offers Draft reply as the manager says, else by this client's rule", () => {

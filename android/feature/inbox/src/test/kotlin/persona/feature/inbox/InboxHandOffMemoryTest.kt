@@ -39,6 +39,7 @@ class InboxHandOffMemoryTest {
     @Test fun resolvingFollowsTheSharedCases() {
         for (case in fixture["resolve"]!!.jsonArray.map { it.jsonObject }) {
             if (case["needs_new_chat"]?.jsonPrimitive?.boolean == true) continue // no New Chat target on Android
+            if (case["needs_conversation"]?.jsonPrimitive?.boolean == true) continue // existing-conversation target not yet on Android (#20431)
             val listed = case["listed"]!!.jsonArray.map { it.jsonPrimitive.content }
             val r = InboxHandOffMemory.resolve(case.text("remembered")) { it in listed }
             val name = case.text("name")
