@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -78,16 +81,25 @@ func oracleBuildFleetIn(l i18n.Lang, agents []oracleInput, ixs []proto.Interacti
 		sess := n.agent.Session
 		key := sess.MachineID + "/" + sess.SessionID
 		asked[key] = true
-		item := FleetItem{ID: key, Title: agentTitle(&sess, fleetTitleMax), Place: agentPlace(n.agent.Machine, &sess, fleetPlaceMax),
-			Kind: proto.IxScreen, Detail: i18n.T(l, "hub-liveactivity.screen")}
+		item := FleetItem{
+			ID:     assistantwire.FleetItemID(key),
+			Title:  agentTitle(&sess, fleetTitleMax),
+			Place:  agentPlace(n.agent.Machine, &sess, fleetPlaceMax),
+			Kind:   assistantwire.FleetItemKind(proto.IxScreen),
+			Detail: i18n.T(l, "hub-liveactivity.screen"),
+		}
 		if ix := n.card; ix != nil {
-			item.Kind, item.Detail = ix.Kind, clip(oneLine(interactionDetail(l, *ix)), fleetDetailMax)
+			item.Kind, item.Detail = assistantwire.FleetItemKind(ix.Kind), clip(oneLine(interactionDetail(l, *ix)), fleetDetailMax)
 			item.Interaction, item.Since = ix.ID, unixSeconds(ix.CreatedAt)
+			if !ix.CreatedAt.IsZero() {
+				item.InteractionCreatedAt = ix.CreatedAt.UTC().Format(time.RFC3339Nano)
+			}
 			// #12982: no buttons for a permission without a summary or a plan without a title.
 			blind := ix.Kind == proto.IxPermission && strings.TrimSpace(ix.Summary) == "" ||
 				ix.Kind == proto.IxPlan && strings.TrimSpace(planTitle(ix.Plan)) == ""
 			if len(ix.Fields) > 0 || blind {
 				item.Interaction = ""
+				item.InteractionCreatedAt = ""
 			}
 		}
 		needs = append(needs, item)
@@ -119,8 +131,13 @@ func oracleBuildFleetIn(l i18n.Lang, agents []oracleInput, ixs []proto.Interacti
 			if since.IsZero() {
 				since = sess.UpdatedAt
 			}
-			it := FleetItem{ID: key, Title: agentTitle(&sess, fleetTitleMax), Place: agentPlace(a.Machine, &sess, fleetPlaceMax), Kind: "working",
-				Since: unixSeconds(since)}
+			it := FleetItem{
+				ID:    assistantwire.FleetItemID(key),
+				Title: agentTitle(&sess, fleetTitleMax),
+				Place: agentPlace(a.Machine, &sess, fleetPlaceMax),
+				Kind:  assistantwire.FleetItemKindWorking,
+				Since: unixSeconds(since),
+			}
 			if sess.BackgroundWorking {
 				it.Background, it.Detail = true, backgroundDetail(l, &sess)
 				it.Progress = backgroundProgress(&sess)
@@ -130,8 +147,14 @@ func oracleBuildFleetIn(l i18n.Lang, agents []oracleInput, ixs []proto.Interacti
 			if sess.Assistant || sess.Loop != nil {
 				continue
 			}
-			unread = append(unread, FleetItem{ID: key, Title: agentTitle(&sess, fleetTitleMax), Place: agentPlace(a.Machine, &sess, fleetPlaceMax), Kind: "unread",
-				Detail: clip(oneLine(firstLine(sess.LastText)), fleetDetailMax), Since: unixSeconds(sess.UpdatedAt)})
+			unread = append(unread, FleetItem{
+				ID:     assistantwire.FleetItemID(key),
+				Title:  agentTitle(&sess, fleetTitleMax),
+				Place:  agentPlace(a.Machine, &sess, fleetPlaceMax),
+				Kind:   assistantwire.FleetItemKindUnread,
+				Detail: clip(oneLine(firstLine(sess.LastText)), fleetDetailMax),
+				Since:  unixSeconds(sess.UpdatedAt),
+			})
 		}
 	}
 	sort.SliceStable(working, func(i, j int) bool { return working[i].Since < working[j].Since })
@@ -139,11 +162,11 @@ func oracleBuildFleetIn(l i18n.Lang, agents []oracleInput, ixs []proto.Interacti
 	st.NeedsYou, st.Working, st.Unread = len(needs), len(working), len(unread)
 	switch {
 	case st.NeedsYou > 0:
-		st.Phase = "needsYou"
+		st.Phase = assistantwire.FleetPhaseNeedsYou
 	case st.Working > 0:
-		st.Phase = "working"
+		st.Phase = assistantwire.FleetPhaseWorking
 	case st.Unread > 0:
-		st.Phase = "done"
+		st.Phase = assistantwire.FleetPhaseDone
 	}
 	if len(working) > 0 {
 		st.WorkingSince = working[0].Since
@@ -239,7 +262,7 @@ func randomFleet(rng *rand.Rand) ([]fleetInput, []proto.Interaction, map[string]
 			}
 			if s.BackgroundWorking {
 				for range rng.IntN(3) {
-					s.Workflows = append(s.Workflows, proto.Workflow{Name: pick("", "parity-audit"), Phase: pick("", "Verify"),
+					s.Workflows = append(s.Workflows, proto.Workflow{Name: pick("", "parity-audit"), Phase: proto.WorkflowPhase(pick("", "Verify")),
 						Running: rng.IntN(3) > 0, StartedAt: at(), AgentsStarted: rng.IntN(5), AgentsDone: rng.IntN(5) - 1})
 				}
 				for range rng.IntN(3) {
@@ -278,11 +301,15 @@ func randomFleet(rng *rand.Rand) ([]fleetInput, []proto.Interaction, map[string]
 }
 
 // The fleet and Persona Link's summary are what they were before the agents were read by pointer and only the shown
-// items were made, byte for byte, for random fleets in each language.
+// items were made, byte for byte, for random fleets in each language. The agents are the ones fleetInputsInto hands
+// over, without quiet tasks' and directory-hidden ones (a quiet task's cards stay, as visiblePendingCards keeps them):
+// fleetcount leaves those agents off the Live Activity, whose rule the working rows follow too, where the oracle
+// counted every agent it was handed.
 func TestFleetMatchesOracle(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 11))
 	for round := range 1500 {
 		agents, ixs, told := randomFleet(rng)
+		agents = slices.DeleteFunc(agents, func(a fleetInput) bool { return fleetcountadapt.Visibility(a.Session).LeftOut() })
 		old := make([]oracleInput, len(agents))
 		for i, a := range agents {
 			old[i] = oracleInput{Machine: a.Machine, Session: *a.Session, Muted: a.Muted, TurnStart: a.TurnStart}
@@ -300,3 +327,18 @@ func TestFleetMatchesOracle(t *testing.T) {
 		}
 	}
 }
+
+// The oracle's names for what it shares with the fleet, now that the rule a form stands for no agent is fleetcount's
+// and the text is fleetview's: the oracle keeps the words it was written in.
+func cardStands(ix proto.Interaction) bool { return ix.Kind != proto.IxElicitation }
+
+func agentTitle(sess *proto.Session, n int) string {
+	return fleetview.AgentTitle(sessionTitle(sess), n)
+}
+
+var (
+	agentPlace        = fleetview.AgentPlace
+	interactionDetail = fleetview.InteractionDetail
+	unixSeconds       = fleetview.UnixSeconds
+	fit               = fleetview.Fit
+)

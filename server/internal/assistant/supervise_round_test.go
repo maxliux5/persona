@@ -152,7 +152,7 @@ func TestGoldenBackgroundSupervisorFresh(t *testing.T) {
 			want = append(want, roundHeaderLine)
 		case strings.HasPrefix(line, "<persona-supervision level="):
 			want = append(want, prompts.SuperviseRoundMarker)
-		case line == "   验收标准：PR 合并到 main":
+		case line == "   验收标准用 todo_get 取原文" && strings.Contains(want[len(want)-2], "任务「修登录崩溃」"):
 			want = append(want, "   上次结论（11-14 10:20）：rework，补深色截图")
 		}
 	}
@@ -347,7 +347,7 @@ func TestBackgroundSwitchOnAfterARoundAsksForEveryTool(t *testing.T) {
 // its turn held as any supervision message's.
 func TestBackgroundQueuedWakeAfterManagerRestart(t *testing.T) {
 	// The queue now rechecks the task ledger after restart, so persist both in a real database.
-	database, err := db.Open(context.Background(), newDatabase(t), db.AllSets)
+	database, err := db.Open(context.Background(), newMigratedDatabase(t, db.AllSets), db.AllSets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,10 +474,10 @@ func TestRoundToolSet(t *testing.T) {
 	retry := phoneToolRetry
 	phoneToolRetry = time.Millisecond // the fake has no phone: its tools are asked for briefly
 	t.Cleanup(func() { phoneToolRetry = retry })
-	s, _, _ := newBackgroundService(t)
 	devices := newFleetDevs()
 	devices.add("server", "server")
-	s.devs = devices
+	s, _ := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: devices})
+	s.noBackground = false
 	names := func(set string) []string {
 		t.Helper()
 		params := map[string]any{"session_id": "conv1", "assistant": true}
@@ -507,7 +507,10 @@ func TestRoundToolSet(t *testing.T) {
 		t.Fatalf("the round's tools %v, want %v", round, want)
 	}
 	for _, n := range roundToolNames {
-		if !slices.Contains(roundConnectorTools, n) && !slices.Contains(round, n) { // they come with their extension or connector, not here
+		// The connector tools come with their extension or connector, not here. expand_event is listed only with a store
+		// that keeps system event payloads, and this manager has none: TestExpandEventRoundTripAfterRestart checks the
+		// round lists it on the database.
+		if !slices.Contains(roundConnectorTools, n) && n != expandEventTool && !slices.Contains(round, n) {
 			t.Errorf("the round lacks %s", n)
 		}
 	}
@@ -551,7 +554,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 			i18n.Args{"before": i18n.T(i18n.Default, "assistant-settings_tool.off"), "after": i18n.T(i18n.Default, "assistant-settings_tool.on")})
 		go func() {
 			q, ok := awaitCard(s)
-			if !ok || q.Summary != card {
+			if !ok || cardChange(q.Summary) != card {
 				t.Errorf("card %q (%v), want %q", q.Summary, ok, card)
 				return
 			}

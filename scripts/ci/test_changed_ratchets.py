@@ -13,8 +13,10 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import changed_ratchets  # noqa: E402
+import everyday_copy_ratchet  # noqa: E402
 import sleep_ratchet  # noqa: E402
 import web_font_ratchet  # noqa: E402
+import wire_types_ratchet  # noqa: E402
 
 GO = "server/internal/demo/demo_test.go"
 NEW_GO = "server/internal/demo/new_test.go"
@@ -111,6 +113,23 @@ class CheckTests(RepositoryCase):
         self.commit("raised")
         base = self.git("rev-parse", "main")
         self.assertEqual(self.check(), (sleep_ratchet.raised_against({GO: 2}, {GO: 1}, base[:12]), []))
+
+    def test_a_raised_wire_types_baseline_fails_and_a_lowered_one_merges(self):
+        import json
+        rel = wire_types_ratchet.BASELINE_REL
+        self.git("checkout", "-q", "main")
+        self.write(rel, json.dumps({"metrics": {"bare-id": {"A.ID": 1}}}))
+        self.commit("main has the baseline")
+        self.git("checkout", "-q", "change")
+        self.git("merge", "-q", "main")
+        self.write(rel, json.dumps({"metrics": {"bare-id": {}}}))
+        self.commit("lowered")
+        self.assertEqual(self.check(), ([], []))
+        self.write(rel, json.dumps({"metrics": {"bare-id": {"A.ID": 1, "B.ID": 1}}}))
+        self.commit("raised")
+        failures, _ = self.check()
+        self.assertEqual(1, len(failures))
+        self.assertIn("B.ID", failures[0])
 
     def test_a_moved_file_keeps_its_entry_and_a_moved_raise_still_fails(self):
         moved = "server/internal/modules/demo/demo_test.go"
@@ -212,6 +231,18 @@ class CheckTests(RepositoryCase):
         self.write("web/src/views/Demo.test.tsx", tsx(4))
         self.commit("one more size, and a test with sizes")
         self.assertEqual(self.check(), (web_font_ratchet.violations({WEB: 3}, {WEB: 2}), []))
+
+    def test_everyday_copy_uses_its_own_counter_and_allowlist(self):
+        self.on_main(lambda: self.write(everyday_copy_ratchet.BASELINE_REL, everyday_copy_ratchet.render({})))
+        self.git("merge", "-q", "--no-edit", "main")
+        self.write(WEB, "export const Demo = () => <p>herdr</p>;\n")
+        self.write("web/src/views/chat/BotmuxMessages.tsx", "export const Raw = () => <p>botmux</p>;\n")
+        self.commit("new jargon, and an allowlisted diagnostic view")
+        self.assertEqual(self.check(), (everyday_copy_ratchet.violations({WEB: 1}, {}), []))
+        self.write(everyday_copy_ratchet.BASELINE_REL, everyday_copy_ratchet.render({WEB: 1}))
+        self.commit("attempt to admit the new jargon")
+        base = self.git("rev-parse", "main")
+        self.assertEqual(self.check(), (everyday_copy_ratchet.raised_against({WEB: 1}, {}, base[:12]), []))
 
     def test_font_sizes_that_move_to_a_new_file_with_the_baseline_pass(self):
         self.write(WEB, tsx(0))

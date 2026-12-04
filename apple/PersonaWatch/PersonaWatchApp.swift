@@ -1,5 +1,6 @@
 import SwiftUI
 import WatchKit
+import WidgetKit
 import PersonaWire
 
 @main
@@ -192,6 +193,10 @@ final class WatchModel {
             Task { await self?.fetchPet() }
         }
         WatchSync.shared.onMinutes = { [weak self] m in self?.minutes = m }
+        // The phone's word on its hub's recording module changed (#15214): the Record complication draws it.
+        WatchSync.shared.onRecordingAllowance = {
+            WidgetCenter.shared.reloadTimelines(ofKind: PhoneRecordingAllowance.recordWidgetKind)
+        }
         WatchSync.shared.onSummary = { [weak self] s in
             guard let self, WatchGroupRefresh.acceptsSummary(at: s.at, lastUpdate: self.lastUpdate) else { return }
             // Which hubs fold side sessions (#7944): the watch reads no hello, so its own reads of them fold as the phone said.
@@ -334,18 +339,25 @@ final class WatchModel {
     func canAnswer(_ ix: Interaction) -> Bool { ix.canAnswer(session: sessions.first { $0.key == ix.sessionKey }) }
 
     func resolve(_ ix: Interaction, _ r: Resolution) async {
+        let current = interactions.first { $0.uid == ix.uid } ?? ix
         // To the hub of the interaction's own group.
-        guard canAnswer(ix), let api = api(ix.group) else { return }
+        guard canAnswer(ix), !current.answerLocked, let api = api(ix.group) else { return }
         do {
-            _ = try await api.resolve(ix.id, r)
-            interactions.removeAll { $0.uid == ix.uid }
-            petInteractions.removeAll { $0.uid == ix.uid }
+            let result = try await api.resolve(ix.id, r, occurrence: ix.createdAtWire, canQueue: ix.canQueueAnswer == true)
+            if result.status == AnswerDelivery.queued.rawValue {
+                interactions = markInteractionAnswerQueued(interactions, answered: ix)
+                petInteractions = markInteractionAnswerQueued(petInteractions, answered: ix)
+                WKInterfaceDevice.current().play(.click)
+                return
+            }
+            interactions.removeAll { interactionRemovalMatches($0, resolved: ix) }
+            petInteractions.removeAll { interactionRemovalMatches($0, resolved: ix) }
             forgetSeen(ix.uid)
             WKInterfaceDevice.current().play(.success)
         } catch let e as APIError where e.status == 410 {
             // Already ended on server: remove interaction cleanly without error
-            interactions.removeAll { $0.uid == ix.uid }
-            petInteractions.removeAll { $0.uid == ix.uid }
+            interactions.removeAll { interactionRemovalMatches($0, resolved: ix) }
+            petInteractions.removeAll { interactionRemovalMatches($0, resolved: ix) }
             forgetSeen(ix.uid)
             WKInterfaceDevice.current().play(.directionDown)
         } catch {
@@ -567,6 +579,8 @@ struct WatchRootView: View {
                     case "complication": PetComplicationPreview()
                     case "allday-complication": AllDayComplicationPreview()
                     case "record-complication": MeetingRecordingComplicationPreview()
+                    case "intake-complication": WatchIntakePreview()
+                    case "tell-health": TellHealthPreview(api: model.api)
                     default: WatchPetView()
                     }
                 }
@@ -576,6 +590,8 @@ struct WatchRootView: View {
                     case "allday": allDay.pageRequested = true
                     case "allday-complication": openedPetPage = "allday-complication"
                     case "record-complication": openedPetPage = "record-complication"
+                    case "intake-complication": openedPetPage = "intake-complication"
+                    case "tell-health": openedPetPage = "tell-health"
                     default: break
                     }
                 }
@@ -705,8 +721,11 @@ struct WatchInteractionView: View {
     var interaction: Interaction
     @State private var picks: [String: Set<String>] = [:]
 
-    /// Why the page is greyed out (exactly when `.disabled(!model.canAnswer(interaction))` below holds); worded like
-    /// the phone's note (Android `approvalBlockedReason`).
+    private var currentInteraction: Interaction {
+        model.interactions.first { $0.uid == interaction.uid } ?? interaction
+    }
+
+    /// Why the session can't be answered here, worded like the phone's note (Android `approvalBlockedReason`).
     private var blockedReason: String? {
         guard !model.canAnswer(interaction) else { return nil }
         guard let session = model.sessions.first(where: { $0.key == interaction.sessionKey }) else {
@@ -717,11 +736,23 @@ struct WatchInteractionView: View {
             : String(localized: "This session can't be approved on the watch. Handle it on the computer.")
     }
 
+    private func answerDeliveryMessage(_ delivery: AnswerDelivery) -> LocalizedStringKey {
+        switch delivery {
+        case .queued: "The answer is queued. It will be delivered when the Agent is idle."
+        case .unconfirmed: "Codex did not confirm the answer. Check the conversation or terminal before trying again."
+        case .inputDraft: "The terminal has a draft. Send or clear it there, then submit your answer again."
+        case .dialogOpen: "The terminal is waiting for a choice. Resolve it there, then submit your answer again."
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Watch.blockSpacing) {
                 if let blockedReason {
                     Text(blockedReason).font(Theme.Font.caption).foregroundStyle(Theme.cautionText)
+                }
+                if let delivery = currentInteraction.answerDeliveryState {
+                    Text(answerDeliveryMessage(delivery)).font(Theme.Font.caption).foregroundStyle(.secondary)
                 }
                 switch interaction.kind {
                 case .question:
@@ -824,14 +855,16 @@ struct WatchInteractionView: View {
                 case .elicitation: // an MCP form or link is answered on the phone, which keeps it off the watch: its message only
                     Text(interaction.watchSummary).font(.footnote)
                 }
-                Button("Handle on Computer") { act(.dismissed) }
-                    .lineLimit(1).minimumScaleFactor(0.8).font(.caption2).foregroundStyle(.secondary)
+                if interaction.noHandBack != true {
+                    Button("Handle on Computer") { act(.dismissed) }
+                        .lineLimit(1).minimumScaleFactor(0.8).font(.caption2).foregroundStyle(.secondary)
+                }
             }
         }
         .buttonStyle(.bordered)
         .tint(Theme.primaryText)
         .navigationTitle(interaction.kind.watchTitle)
-        .disabled(!model.canAnswer(interaction))
+        .disabled(!model.canAnswer(interaction) || currentInteraction.answerLocked)
     }
 
     /// Submit was tapped with a question left: say so under the button until every question has a pick.
@@ -861,7 +894,7 @@ struct WatchInteractionView: View {
     }
 
     private func act(_ r: Resolution) {
-        guard model.canAnswer(interaction) else { return }
+        guard model.canAnswer(interaction), !currentInteraction.answerLocked else { return }
         Task {
             await model.resolve(interaction, r)
             dismiss()
@@ -1012,6 +1045,8 @@ struct WatchPairView: View {
     @State private var allDay = WatchAllDay.shared
     /// The phone's `recordingDay`: absent from a phone that doesn't take day recordings, 0 until its user agrees.
     @AppStorage(WatchSync.phoneDayKey) private var phoneDay: Int?
+    /// The phone's word on its hub's recording module (`PhoneRecordingAllowance`, #15214); absent means allowed.
+    @AppStorage(WatchSync.phoneRecordingKey) private var phoneRecording: String?
 
     var body: some View {
         ScrollView {
@@ -1033,7 +1068,8 @@ struct WatchPairView: View {
                 .padding(.top, Theme.Space.s)
                 // Recording needs the phone, not the hub: all-day recording too, once the phone takes it (its page
                 // points to the phone's consent until the user agreed there).
-                if allDay.access(phoneDay: phoneDay) != .hidden {
+                if AllDayAlertPolicy.listed(allDay.access(phoneDay: phoneDay, recording: PhoneRecordingAllowance(wire: phoneRecording)),
+                                            state: allDay.state) {
                     NavigationLink { WatchAllDayView() } label: {
                         Label("All-Day Recording", systemImage: Theme.Icon.allDay).lineLimit(1)
                     }

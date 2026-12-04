@@ -5,7 +5,7 @@ import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { transcriptState, transcriptStatus } from '../lib/map.js'
+import { nativeWorking, transcriptState, transcriptStatus } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
 const ID = '11111111-2222-3333-4444-555555555555'
@@ -341,4 +341,265 @@ test('lagging summaries never truncate freshly exported steps by timestamp alone
   state({ ...idle, step_count: 2, last_modified_time: '2026-01-03T00:00:01Z' })
   await refresh()
   assert.equal(node.last('runtime.sessions').sessions[0].rev, history)
+})
+
+test('canceling and busy native states count as working while unspecified and unknown states stay fail-closed', () => {
+  const reply = step('PLANNER_RESPONSE', { content: 'Running the experiment' })
+  for (const status of ['CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_CANCELING', 'CASCADE_RUN_STATUS_BUSY']) {
+    assert.equal(nativeWorking({ status }), true, `${status} is nativeWorking`)
+    assert.deepEqual(transcriptState([reply], { status }), { status: 'working' }, `${status} maps to working`)
+    assert.equal(nativeWorking({ status, killed: 1 }), false, `killed ${status} is not working`)
+    assert.deepEqual(transcriptState([reply], { status, killed: 1 }), { status: 'idle' }, `killed ${status} maps to idle`)
+  }
+  assert.equal(nativeWorking({ status: 'CASCADE_RUN_STATUS_UNSPECIFIED' }), false)
+  assert.deepEqual(
+    transcriptState([reply], { status: 'CASCADE_RUN_STATUS_UNSPECIFIED', step_count: 1 }),
+    { status: 'unknown', reason: 'summary_not_idle' },
+  )
+})
+
+test('empty conversations with an idle zero-step summary report idle without relaxing non-empty or non-zero controls', () => {
+  assert.deepEqual(transcriptState([], { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 0 }), { status: 'idle' })
+  assert.deepEqual(transcriptState([], { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 1 }), { status: 'unknown', reason: 'no_relevant_step' })
+  assert.deepEqual(transcriptState([], undefined), { status: 'unknown', reason: 'no_relevant_step' })
+  assert.deepEqual(transcriptState([], { status: '', step_count: 0 }), { status: 'unknown', reason: 'no_relevant_step' })
+  assert.deepEqual(transcriptState([], { status: 'CASCADE_RUN_STATUS_UNSPECIFIED', step_count: 0 }), { status: 'unknown', reason: 'no_relevant_step' })
+  assert.deepEqual(transcriptState([step('CHECKPOINT')], { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 0 }), { status: 'unknown', reason: 'no_relevant_step' })
+  assert.deepEqual(transcriptState([step('CHECKPOINT')], { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 1 }), { status: 'unknown', reason: 'no_relevant_step' })
+})
+
+test('runtime reports canceling and busy native summaries as working and logs sanitized unrecognized status tokens once', { timeout: 15_000 }, async (t) => {
+  const created_at = new Date().toISOString()
+  const { node, state, refresh, logs } = await fixture(t, [step('PLANNER_RESPONSE', { created_at, content: 'Private narration' })], {
+    status: 'CASCADE_RUN_STATUS_CANCELING', step_count: 1,
+  })
+  assert.equal(node.last('runtime.sessions').sessions[0].status, 'working')
+  assert.deepEqual(unknownReports(logs), [])
+
+  state({ status: 'CASCADE_RUN_STATUS_BUSY', step_count: 1 })
+  assert.equal(await refresh(), 'working')
+  assert.deepEqual(unknownReports(logs), [])
+
+  state({ status: 'CASCADE_RUN_STATUS_UNSPECIFIED', step_count: 1 })
+  assert.equal(await refresh(), 'unknown')
+  assert.equal(await refresh(), 'unknown')
+  assert.deepEqual(unknownReports(logs), ['agy unknown status: summary_not_idle 1'])
+  assert.deepEqual(
+    logs.filter((line) => line.startsWith('agy unrecognized summary status:')),
+    ['agy unrecognized summary status: CASCADE_RUN_STATUS_UNSPECIFIED'],
+    'enum token logged once without duplicates',
+  )
+
+  state({ status: 'Private 12345678-1234-4123-8123-1234567890ab', step_count: 1 })
+  assert.equal(await refresh(), 'unknown')
+  assert.ok(logs.includes('agy unrecognized summary status: <other>'))
+  assert.ok(!logs.some((line) => /Private|12345678-1234/.test(line)), 'never logs non-enum status text or IDs')
+})
+
+test('freshly started Persona session stays idle when agy creates an empty transcript file before writing a summary row', { timeout: 15_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'persona-agy-empty-start-'))
+  const agyDir = join(home, 'agy')
+  const freshId = '22222222-3333-4444-8555-666666666666'
+  mkdirSync(agyDir, { recursive: true })
+  const binary = join(home, 'fake-agy.mjs')
+  writeFileSync(binary, `#!/usr/bin/env node
+if (process.argv.includes('models')) { console.log('test-model\\tTest Model'); process.exit(0) }
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const req = JSON.parse(line)
+  if (req.id === undefined) return
+  if (req.method === 'session/new') {
+    const logs = join(${JSON.stringify(agyDir)}, 'brain', '${freshId}', '.system_generated', 'logs')
+    mkdirSync(logs, { recursive: true })
+    writeFileSync(join(logs, 'transcript.jsonl'), '')
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: '${freshId}' } }) + '\\n')
+    return
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} }) + '\\n')
+})
+`, { mode: 0o700 })
+  const node = await startFakeNode(t)
+  const logs = []
+  const runtime = createAgyRuntime({ home, agyDir, agyBin: binary, socketPath: node.path, log: (line) => logs.push(line) })
+  t.after(async () => {
+    await runtime.stop()
+    rmSync(home, { recursive: true, force: true })
+  })
+  runtime.start()
+  await node.ready
+  const started = await node.peer.call('session.start', { cwd: home })
+  assert.equal(started.session.session_id, `agy-${freshId}`)
+  await until('fresh session listed as idle', () => {
+    const row = node.last('runtime.sessions')?.sessions.find((s) => s.session_id === `agy-${freshId}`)
+    return row?.status === 'idle'
+  })
+  assert.deepEqual(unknownReports(logs), [])
+})
+
+test('quiet unspecified summary status resolves idle/done while staying fail-closed on fresh, active, unrecognized, and lagging states', () => {
+  const reply = step('PLANNER_RESPONSE', { content: 'Finished work' })
+  const tool = step('GENERIC', { content: 'Tool output' })
+  for (const status of ['', 'CASCADE_RUN_STATUS_UNSPECIFIED']) {
+    assert.deepEqual(transcriptState([reply], { status, step_count: 1 }, { quietUnspecified: true }), { status: 'done' })
+    assert.deepEqual(transcriptState([reply], { status, step_count: 3 }, { quietUnspecified: true }), { status: 'done' })
+    assert.deepEqual(transcriptState([tool], { status, step_count: 1 }, { quietUnspecified: true }), { status: 'idle' })
+    assert.deepEqual(transcriptState([], { status, step_count: 0 }, { quietUnspecified: true }), { status: 'idle' })
+    assert.deepEqual(transcriptState([reply], { status, step_count: 0 }, { quietUnspecified: true }), { status: 'unknown', reason: 'summary_behind' })
+    assert.deepEqual(transcriptState([reply], { status, step_count: 1, not_fully_idle: 1 }, { quietUnspecified: true }), { status: 'working' })
+    assert.deepEqual(transcriptState([reply], { status, step_count: 1, killed: 1 }, { quietUnspecified: true }), { status: 'idle' })
+    assert.deepEqual(transcriptState([reply], { status, step_count: 1 }), { status: 'unknown', reason: 'summary_not_idle' })
+  }
+  assert.deepEqual(
+    transcriptState([reply], { status: 'FUTURE_STATUS', step_count: 1 }, { quietUnspecified: true }),
+    { status: 'unknown', reason: 'summary_not_idle' },
+  )
+})
+
+test('agy 1.5.22+ quiet empty/unspecified summary status resolves done/idle without summary_not_idle flapping while fresh writes stay unknown', { timeout: 15_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'persona-agy-quiet-empty-'))
+  const agyDir = join(home, 'agy')
+  const logsDir = join(agyDir, 'brain', ID, '.system_generated', 'logs')
+  const convDir = join(agyDir, 'conversations')
+  mkdirSync(logsDir, { recursive: true })
+  mkdirSync(convDir, { recursive: true })
+  const transcriptPath = join(logsDir, 'transcript.jsonl')
+  const convDbPath = join(convDir, `${ID}.db`)
+  const convWalPath = `${convDbPath}-wal`
+  const oldTime = new Date(Date.now() - 120_000)
+  const freshTime = new Date()
+
+  writeFileSync(transcriptPath, JSON.stringify({
+    step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at, content: 'Quiet completed reply',
+  }) + '\n')
+  writeFileSync(convDbPath, 'db')
+  writeFileSync(convWalPath, 'wal')
+  utimesSync(transcriptPath, oldTime, oldTime)
+  utimesSync(convDbPath, oldTime, oldTime)
+  utimesSync(convWalPath, oldTime, oldTime)
+
+  const summaryFile = join(agyDir, 'conversation_summaries.db')
+  const db = new DatabaseSync(summaryFile)
+  db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle NUMERIC, killed NUMERIC, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
+  const setState = (status, extra = {}) => {
+    db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(ID, status, extra.not_fully_idle ?? 0, extra.killed ?? 0, extra.step_count ?? 2, 'Quiet session', '[]', new Date().toISOString())
+  }
+  setState('')
+
+  const binary = join(home, 'fake-agy.mjs')
+  writeFileSync(binary, `#!/usr/bin/env node
+if (process.argv.includes('models')) { console.log('test-model\\tTest Model'); process.exit(0) }
+import { createInterface } from 'node:readline'
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const req = JSON.parse(line)
+  if (req.id === undefined) return
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} }) + '\\n')
+})
+`, { mode: 0o700 })
+
+  const node = await startFakeNode(t)
+  const logLines = []
+  const runtime = createAgyRuntime({ home, agyDir, agyBin: binary, socketPath: node.path, log: (l) => logLines.push(l) })
+  t.after(async () => {
+    await runtime.stop()
+    db.close()
+    rmSync(home, { recursive: true, force: true })
+  })
+  runtime.start()
+  await node.ready
+  const refresh = async (title) => {
+    const before = node.all('runtime.sessions').length
+    await node.peer.call('session.rename', { session_id: SESSION, title })
+    await until('inventory refreshed', () => node.all('runtime.sessions').length > before)
+    return node.last('runtime.sessions').sessions.find((s) => s.session_id === SESSION)?.status
+  }
+
+  await until('quiet empty status listed as done', () =>
+    node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)?.status === 'done')
+  assert.deepEqual(unknownReports(logLines), [])
+
+  // CASCADE_RUN_STATUS_UNSPECIFIED when quiet also resolves to done.
+  setState('CASCADE_RUN_STATUS_UNSPECIFIED')
+  assert.equal(await refresh('unspec-quiet'), 'done')
+
+  // Fresh write to conversation .db-wal stays fail-closed unknown.
+  setState('')
+  utimesSync(convWalPath, freshTime, freshTime)
+  assert.equal(await refresh('fresh-wal'), 'unknown')
+
+  // Once quiet again, returns to done; not_fully_idle=1 stays working; unrecognized status stays unknown.
+  utimesSync(convWalPath, oldTime, oldTime)
+  assert.equal(await refresh('quiet-again'), 'done')
+  setState('', { not_fully_idle: 1 })
+  assert.equal(await refresh('not-fully-idle'), 'working')
+  setState('FUTURE_STATUS')
+  assert.equal(await refresh('future-status'), 'unknown')
+})
+
+test('launchers.check probe conversation with empty workspace_uris stays hidden across companion restart', { timeout: 15_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'persona-agy-probe-hide-'))
+  const agyDir = join(home, 'agy')
+  const probeId = '33333333-4444-4555-8666-777777777777'
+  const realId = '44444444-5555-4666-8777-888888888888'
+  mkdirSync(agyDir, { recursive: true })
+
+  const binary = join(home, 'fake-agy.mjs')
+  writeFileSync(binary, `#!/usr/bin/env node
+if (process.argv.includes('models')) { console.log('test-model\\tTest Model'); process.exit(0) }
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const req = JSON.parse(line)
+  if (req.id === undefined) return
+  if (req.method === 'session/new') {
+    const logs = join(${JSON.stringify(agyDir)}, 'brain', '${probeId}', '.system_generated', 'logs')
+    mkdirSync(logs, { recursive: true })
+    writeFileSync(join(logs, 'transcript.jsonl'), JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'ok' }) + '\\n')
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: '${probeId}' } }) + '\\n')
+    return
+  }
+  if (req.method === 'session/prompt') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: '${probeId}', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } }) + '\\n')
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } }) + '\\n')
+    return
+  }
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} }) + '\\n')
+})
+`, { mode: 0o700 })
+
+  const realLogs = join(agyDir, 'brain', realId, '.system_generated', 'logs')
+  mkdirSync(realLogs, { recursive: true })
+  writeFileSync(join(realLogs, 'transcript.jsonl'), JSON.stringify({ step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Real answer' }) + '\n')
+
+  const db = new DatabaseSync(join(agyDir, 'conversation_summaries.db'))
+  db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle NUMERIC, killed NUMERIC, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
+  db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, 0, 0, 1, ?, ?, ?)').run(probeId, 'CASCADE_RUN_STATUS_IDLE', 'Probe', '[]', new Date().toISOString())
+  db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, 0, 0, 1, ?, ?, ?)').run(realId, 'CASCADE_RUN_STATUS_IDLE', 'Real chat', '[]', new Date().toISOString())
+
+  const node = await startFakeNode(t)
+  const checkDir = mkdtempSync(join(tmpdir(), 'persona-check-'))
+  let runtime = createAgyRuntime({ home, agyDir, agyBin: binary, socketPath: node.path, log: () => {} })
+  t.after(async () => {
+    await runtime?.stop()
+    db.close()
+    rmSync(checkDir, { recursive: true, force: true })
+    rmSync(home, { recursive: true, force: true })
+  })
+  runtime.start()
+  await node.ready
+  const res = await node.peer.call('launchers.check', { cwd: checkDir, prompt: 'Reply with exactly one word: ok' })
+  assert.equal(res.ok, true)
+  rmSync(checkDir, { recursive: true, force: true })
+
+  // Restart companion: probe conversation with empty workspace_uris stays hidden, real session stays visible.
+  await runtime.stop()
+  const node2 = await startFakeNode(t)
+  runtime = createAgyRuntime({ home, agyDir, agyBin: binary, socketPath: node2.path, log: () => {} })
+  runtime.start()
+  await node2.ready
+  await until('real session listed after restart', () => node2.last('runtime.sessions')?.sessions?.length > 0)
+  assert.deepEqual(node2.last('runtime.sessions').sessions.map((s) => s.session_id), [`agy-${realId}`])
 })

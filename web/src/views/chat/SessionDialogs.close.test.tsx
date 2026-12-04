@@ -56,11 +56,12 @@ it("closes a runtime with the close capability through the existing confirmation
   expect(completed).toHaveBeenCalledOnce();
 });
 
-it("dismisses the confirmation if the runtime went offline meanwhile", async () => {
+it("drops the Close button and says why if the runtime went offline meanwhile (#20731)", async () => {
   act(() => upsertSession({ ...session, status: "offline" }));
-  await confirm();
+  const dialog = document.querySelector("[role=dialog]")!;
+  expect([...dialog.querySelectorAll("button")].map((button) => button.textContent)).not.toContain("Close agent");
+  expect(dialog.textContent).toContain(t("close-agent.nothing_to_close"));
   expect(fetcher).not.toHaveBeenCalled();
-  expect(closed).toHaveBeenCalledOnce();
   expect(completed).not.toHaveBeenCalled();
 });
 
@@ -173,5 +174,23 @@ describe("Close…", () => {
     expect(dialog().textContent).not.toContain(t("close-agent.archive_close_detail", { title: "Fix the build", machine: "Example computer" }));
     await act(async () => buttonNamed(t("close-agent.close_agent"))!.click());
     expect(posted()).toEqual(["/sessions/m/claude-1/close"]);
+  });
+
+  it("lets an off-page session close anyway after a 409 archive refusal even when appArchiveDeps.restore briefly adds it", async () => {
+    const offPage: Session = { ...claude, session_id: "off-page-busy" };
+    vi.spyOn(appArchiveDeps, "refresh").mockImplementation(async () => {
+      // Simulates hub reconciliation dropping the off-page session back out of the store.
+      reset();
+      Object.assign(getState(), { features: ["agent_session_archives", "agent_session_archive_close"] });
+    });
+    fetcher.mockReset().mockImplementation(async (url: string) =>
+      String(url).includes("/archive") ? json({ error: "busy", code: "agent_busy" }, 409) : json({ ok: true }));
+    await act(async () => root.render(<CloseAgentDialog session={offPage} machineName="Example computer" open onClose={closed} />));
+    await act(async () => buttonNamed(t("close-agent.archive_close"))!.click());
+    expect(closed).not.toHaveBeenCalled();
+    expect(dialog().querySelector("[data-close-busy]")?.textContent).toBe(t("close-agent.busy_working"));
+    await act(async () => buttonNamed(t("close-agent.close_anyway"))!.click());
+    expect(posted()).toEqual(["/sessions/m/off-page-busy/archive?close=1", "/sessions/m/off-page-busy/close"]);
+    expect(closed).toHaveBeenCalledOnce();
   });
 });

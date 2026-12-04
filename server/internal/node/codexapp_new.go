@@ -60,28 +60,26 @@ var (
 	// codexAppCLI is the Codex CLI the App bundles (the same version as the App's own app-server), else one on PATH or
 	// where Codex installs (a variable: tests use their own).
 	codexAppCLI = func() (string, error) {
-		if runtime.GOOS == "windows" {
-			if p := bundledCodexAppCLI(); p != "" {
-				return p, nil
-			}
-		}
-		if p := bundledCodexCLI(); p != "" {
+		if p := codexAppCLIOnDisk(); p != "" {
 			return p, nil
 		}
 		return agentExecutable("codex")
 	}
 
-	// bundledCodexCLI is the Codex CLI the ChatGPT app bundles on a Mac, "" when there is none (a variable: tests use
+	// bundledCodexCLI is the Codex CLI a desktop app bundles on a Mac, "" when there is none (a variable: tests use
 	// their own). Its base name is codex, so herdr, codex-start and codexEffortInherited take it for plain codex.
 	bundledCodexCLI = func() string {
-		if runtime.GOOS != "darwin" {
-			return ""
-		}
-		p := "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
-		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode().Perm()&0111 != 0 {
-			return p
+		if paths := bundledCodexCLIs(); len(paths) > 0 {
+			return paths[0]
 		}
 		return ""
+	}
+
+	bundledCodexCLIs = func() []string {
+		if runtime.GOOS != "darwin" {
+			return nil
+		}
+		return codexMacCLIs(os.Stat)
 	}
 
 	// seedCodexAppChat starts a chat named title in dir with codex in home, and returns its thread id (a variable:
@@ -89,6 +87,41 @@ var (
 	seedCodexAppChat          = startCodexAppChat
 	seedCodexAppChatInProject = startCodexAppChatInProject
 )
+
+// Find the chat creation CLI without running shell startup files.
+func codexAppCLIOnDisk() string {
+	if runtime.GOOS == "windows" {
+		if p := bundledCodexAppCLI(); p != "" {
+			return p
+		}
+	}
+	if p := bundledCodexCLI(); p != "" {
+		return p
+	}
+	return agentExecutableOnDisk("codex")
+}
+
+// Prefer Codex's own bundle, then the older ChatGPT bundle. Keep discovery shared with queue delivery.
+func codexMacCLIs(stat func(string) (os.FileInfo, error)) []string {
+	var paths []string
+	for _, app := range []string{"/Applications/Codex.app", "/Applications/ChatGPT.app"} {
+		if st, err := stat(app); err != nil || !st.IsDir() {
+			continue
+		}
+		resources := filepath.Join(app, "Contents", "Resources")
+		relative := []string{"codex", "codex-cli/bin/codex"}
+		if filepath.Base(app) == "ChatGPT.app" {
+			relative = []string{"codex-cli/bin/codex", "codex"}
+		}
+		for _, rel := range relative {
+			path := filepath.Join(resources, filepath.FromSlash(rel))
+			if st, err := stat(path); err == nil && !st.IsDir() && st.Mode().Perm()&0111 != 0 {
+				paths = append(paths, path)
+			}
+		}
+	}
+	return paths
+}
 
 // isCodexAppLauncher: name is the Codex App's launcher, not a login shell's of that name.
 func isCodexAppLauncher(name string) bool {
@@ -105,7 +138,7 @@ func (n *Node) withCodexAppLauncher(list []proto.Launcher) (out []proto.Launcher
 	if _, err := codexAppCLI(); err != nil {
 		return list, false
 	}
-	return append(slices.Clone(list), proto.Launcher{Name: codexAppLauncher, Source: codexAppSource, Agent: "codex"}), true
+	return append(slices.Clone(list), proto.Launcher{Name: codexAppLauncher, Source: codexAppSource, Agent: "codex", DisplayName: "Codex App"}), true
 }
 
 // startInCodexApp starts a new chat in the Codex App for a start with its launcher; handled false for any other start
@@ -140,6 +173,9 @@ func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHi
 		return nil, refusal("codex_needs_prompt", "在 Codex App 里新开对话需要第一条消息，这次没有发送。", nil)
 	}
 	model, effort := strings.TrimSpace(p.Model), strings.TrimSpace(p.Effort)
+	if (model != "" || effort != "") && !codexDesktopBusAvailable(home) {
+		return nil, codexDesktopUnavailable(ctx)
+	}
 	if model != "" && !proto.ValidModelID(model) {
 		return nil, fmt.Errorf("invalid model %q", model)
 	}
@@ -151,6 +187,12 @@ func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHi
 	dir, err := n.codexAppStartDir(p.Cwd, cmp.Or(prompt, nameHint))
 	if err != nil {
 		return nil, err
+	}
+	backend := backendLaunchFrom(ctx)
+	if backend != nil {
+		if err := backend.beforeDispatch(""); err != nil {
+			return nil, err
+		}
 	}
 	var thread string
 	if projectID == "" {
@@ -171,6 +213,11 @@ func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHi
 		Launcher: codexAppLauncher, Status: proto.StatusIdle, StartedByPersona: true, UpdatedAt: time.Now().UTC()}
 	n.state.put(s.SessionID, sessionState{Launcher: codexAppLauncher, Cwd: dir, StartedAt: s.UpdatedAt,
 		DesktopPendingModel: model, DesktopPendingEffort: effort})
+	if backend != nil {
+		if receiptErr := backend.executor.recordLaunchSession(s.SessionID); receiptErr != nil {
+			return nil, receiptErr
+		}
+	}
 	if err != nil {
 		return s, desktopCreatedError(s, err, false)
 	}
@@ -356,8 +403,22 @@ type codexStdio struct {
 }
 
 func startCodexStdio(ctx context.Context, cli, home, dir string) (*codexStdio, error) {
+	return startCodexStdioWithEnv(ctx, cli, home, dir, nil)
+}
+
+func startCodexStdioWithEnv(ctx context.Context, cli, home, dir string, extraEnv []string) (*codexStdio, error) {
 	ctx, cancel := context.WithTimeout(ctx, codexAppSeedWait)
-	program, env, err := codexStartProgram(cli, true, append(desktopSeedEnv(os.Environ()), "CODEX_HOME="+home))
+	baseEnv := desktopSeedEnv(os.Environ())
+	if len(extraEnv) > 0 {
+		var clear []string
+		for _, kv := range extraEnv {
+			if k, _, ok := strings.Cut(kv, "="); ok && k != "" {
+				clear = append(clear, k)
+			}
+		}
+		baseEnv = append(withoutEnv(baseEnv, clear), extraEnv...)
+	}
+	program, env, err := codexStartProgram(cli, true, append(withoutEnv(baseEnv, []string{"CODEX_HOME"}), "CODEX_HOME="+home))
 	if err != nil {
 		cancel()
 		return nil, err

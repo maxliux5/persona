@@ -1,6 +1,6 @@
 import { parseAPIError } from "./api-errors";
 import { COMPACTED_TEXT, isCompaction } from "./compaction";
-import { stateOf } from "./format";
+import { activityOf } from "./format";
 import { getSession, subscribe } from "./store";
 import type { Compaction, Item } from "./types";
 
@@ -35,9 +35,10 @@ function postCommandItems(items: readonly Item[], snapshot: TerminalCompactionSn
 /** Whether a new compaction boundary was written strictly after the pre-command watermark (and command item, if present). */
 export function hasPostCommandBoundary(items: readonly Item[], snapshot: TerminalCompactionSnapshot): boolean {
   const post = postCommandItems(items, snapshot);
-  const cmdUser = post.find((it) => it.client_msg_id === snapshot.commandMsgId && it.role === "user");
-  const minSeq = cmdUser ? cmdUser.seq : snapshot.afterSeq;
-  return post.some((it) => isBoundaryItem(it) && (cmdUser ? it.seq >= minSeq : it.seq > snapshot.afterSeq));
+  // Claude records `/compact` as a user item; Antigravity maps it to a system notice carrying the same client_msg_id.
+  const cmdItem = post.find((it) => it.client_msg_id === snapshot.commandMsgId && (it.role === "user" || it.role === "system"));
+  const minSeq = cmdItem ? cmdItem.seq : snapshot.afterSeq;
+  return post.some((it) => isBoundaryItem(it) && (cmdItem ? it.seq >= minSeq : it.seq > snapshot.afterSeq));
 }
 
 /** Whether any API error or error notice appeared strictly after the pre-command watermark. */
@@ -181,7 +182,7 @@ export function watchTerminalCompaction(
     }
     const sess = getSession(mid, sid);
     if (!sess) return;
-    const st = stateOf(sess);
+    const st = activityOf(sess);
     if (st === "working") {
       sawWorking = true;
       clearTimeout(settleTimer);

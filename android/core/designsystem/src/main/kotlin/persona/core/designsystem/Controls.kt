@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.*
@@ -117,10 +118,26 @@ fun Modifier.stableAlpha(alpha: Float): Modifier = graphicsLayer { this.alpha = 
  * the 48dp touch target Compose gives a smaller child at its own edge: a 36dp segment inside a clipped frame lost the
  * taps just above it (DS-06, `TouchTargetTest`).
  */
-internal fun Modifier.clipDrawing(shape: Shape): Modifier = drawWithCache {
+fun Modifier.clipDrawing(shape: Shape): Modifier = drawWithCache {
     val outline = Path().apply { addOutline(shape.createOutline(size, layoutDirection, this@drawWithCache)) }
     onDrawWithContent { clipPath(outline) { this@onDrawWithContent.drawContent() } }
 }
+
+/**
+ * Suppresses Material 3's layout-inflating [minimumInteractiveComponentSize] padding for densely stacked bottom
+ * chrome while keeping Compose UI's 48dp minimum touch target expansion on every clickable child
+ * (`docs/design/DESIGN_SYSTEM.md` section 6.3, DS-06).
+ */
+@Composable
+internal fun CompactTouchLayout(content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified, content = content)
+}
+
+/**
+ * Layout height for unraised [JIconButton]s inside compact bars such as the expanded Brief/Board composer toolbar.
+ * Width stays [Tokens.MinTouch.android] and [clipDrawing] preserves Compose's full 48dp vertical touch target.
+ */
+internal val LocalCompactIconHeight = compositionLocalOf { Tokens.MinTouch.android }
 
 enum class JButtonKind { Primary, Secondary, Quiet, Destructive }
 
@@ -226,13 +243,22 @@ fun JIconButton(
     selected: Boolean = false,
     count: Int = 0,
     expandOnHomePress: Boolean = true,
+    onLongClick: (() -> Unit)? = null,
+    onLongClickLabel: String? = null,
 ) {
-    if (count <= 0) JIconButtonBox(icon, contentDescription, onClick, modifier, enabled, raised, tint, badge, selected, expandOnHomePress)
-    else Box(modifier) {
+    if (count <= 0) {
+        JIconButtonBox(
+            icon, contentDescription, onClick, modifier, enabled, raised, tint, badge, selected, expandOnHomePress,
+            onLongClick = onLongClick, onLongClickLabel = onLongClickLabel,
+        )
+    } else Box(modifier) {
         // The circle clips the button's ripple; the capsule hangs over its edge, so it sits outside that clip.
         val palette = PersonaTheme.palette
         val label = if (count > 99) "99+" else "$count"
-        JIconButtonBox(icon, contentDescription, onClick, Modifier, enabled, raised, tint, badge, selected, expandOnHomePress)
+        JIconButtonBox(
+            icon, contentDescription, onClick, Modifier, enabled, raised, tint, badge, selected, expandOnHomePress,
+            onLongClick = onLongClick, onLongClickLabel = onLongClickLabel,
+        )
         Text(label, style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.SemiBold),
             color = palette.ink2, maxLines = 1,
             modifier = Modifier.align(Alignment.BottomEnd).clearAndSetSemantics {}.stableAlpha(if (enabled) 1f else 0.4f)
@@ -267,6 +293,7 @@ fun JHomeNavigationIconButton(
 private fun JIconButtonBox(
     icon: PhIcon, contentDescription: String?, onClick: () -> Unit, modifier: Modifier, enabled: Boolean, raised: Boolean,
     tint: Color?, badge: Boolean, selected: Boolean, expandOnHomePress: Boolean, circular: Boolean = false,
+    onLongClick: (() -> Unit)? = null, onLongClickLabel: String? = null,
 ) {
     val palette = PersonaTheme.palette
     val style = PersonaTheme.style
@@ -299,9 +326,32 @@ private fun JIconButtonBox(
             Modifier.size(40.dp).clip(shape).background(palette.surface).border(1.dp, palette.line, shape)
         }
     }
+    val targetHeight = if (raised) Tokens.MinTouch.android else LocalCompactIconHeight.current
+    val compactHeight = targetHeight < Tokens.MinTouch.android
     Box(
-        modifier.size(48.dp).then(if (interactive && expandOnHomePress) Modifier else Modifier.clip(CircleShape))
-            .clickable(interactionSource = pressSource, indication = LocalIndication.current, enabled = enabled, role = Role.Button, onClick = onClick)
+        modifier.width(Tokens.MinTouch.android).height(targetHeight)
+            .then(
+                when {
+                    interactive && expandOnHomePress -> Modifier
+                    compactHeight -> Modifier.clipDrawing(CircleShape)
+                    else -> Modifier.clip(CircleShape)
+                },
+            )
+            .then(
+                if (onLongClick != null) {
+                    Modifier.combinedClickable(
+                        interactionSource = pressSource,
+                        indication = LocalIndication.current,
+                        enabled = enabled,
+                        role = Role.Button,
+                        onClick = onClick,
+                        onLongClick = onLongClick,
+                        onLongClickLabel = onLongClickLabel,
+                    )
+                } else {
+                    Modifier.clickable(interactionSource = pressSource, indication = LocalIndication.current, enabled = enabled, role = Role.Button, onClick = onClick)
+                },
+            )
             .semantics { if (contentDescription != null) this.contentDescription = contentDescription }
             .stableAlpha(if (enabled) 1f else 0.4f),
         contentAlignment = Alignment.Center,
@@ -407,23 +457,33 @@ fun JTextField(
  * this app's. The keyboard's action key only puts the keyboard away; nothing is sent from the keyboard.
  */
 @Composable
-fun JSecretField(value: String, onValueChange: (String) -> Unit, label: String, modifier: Modifier = Modifier, enabled: Boolean = true) {
+fun JSecretField(
+    value: String, onValueChange: (String) -> Unit, label: String, modifier: Modifier = Modifier, enabled: Boolean = true,
+    masked: Boolean = true, trailing: (@Composable () -> Unit)? = null,
+) {
     val focus = LocalFocusManager.current
     JTextField(
         value, onValueChange, modifier, label = label, singleLine = true, enabled = enabled,
+        trailing = trailing,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false, imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
-        visualTransformation = PasswordVisualTransformation(), autofill = false,
+        visualTransformation = if (masked) PasswordVisualTransformation() else VisualTransformation.None, autofill = false,
     )
 }
 
 @Composable
-fun JSearchField(query: String, onQueryChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier) {
+fun JSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    onClear: (() -> Unit)? = null,
+) {
     val clear = stringResource(R.string.designsystem_search_clear)
     JTextField(
         query, onQueryChange, modifier, placeholder = placeholder, singleLine = true, leading = PhIcons.MagnifyingGlass,
         trailing = if (query.isEmpty()) null else ({
-            Box(Modifier.size(24.dp).clip(CircleShape).clickable(role = Role.Button) { onQueryChange("") }.semantics { contentDescription = clear }, contentAlignment = Alignment.Center) {
+            Box(Modifier.size(24.dp).clip(CircleShape).clickable(role = Role.Button) { (onClear ?: { onQueryChange("") })() }.semantics { contentDescription = clear }, contentAlignment = Alignment.Center) {
                 JIcon(PhIcons.XCircle, null, size = 18.dp, tint = PersonaTheme.palette.ink3, selected = true)
             }
         }),
@@ -879,7 +939,7 @@ fun JChip(
         }
         onRemove?.let { remove ->
             Spacer(Modifier.width(Tokens.Space.xs))
-            Box(Modifier.size(Tokens.Size.icon).clip(CircleShape).clickable(role = Role.Button, onClick = remove)
+            Box(Modifier.minimumInteractiveComponentSize().clip(CircleShape).clickable(role = Role.Button, onClick = remove)
                 .semantics { removeLabel?.let { contentDescription = it } }, contentAlignment = Alignment.Center) {
                 JIcon(persona.core.designsystem.icons.PersonaIcons.close, null, size = JChipTokens.iconSize, tint = ink)
             }

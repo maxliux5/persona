@@ -2,53 +2,152 @@
 // Keep the stable default and a lossless rollback. Link a tracking issue with a plan to graduate or remove the trial.
 // Put permanent module switches in General and other lasting preferences in their owning category. Keep irreversible
 // changes, internal debug controls and placeholder demos out of Labs. ConfigurationForm draws each trial's source.
+import { useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
+import { BASE } from "../../lib/base";
 import type { ConfigurationSource } from "../../lib/configuration/contract";
 import type { ConfigurationGuidance } from "../../lib/configuration/guidance";
+import { ASSISTANT_LABS, TERMINAL_LABS_ID, type LabId } from "../../lib/labs-catalog";
+import { useLabsState } from "../../lib/labs-seen";
+import { markLabsSeen } from "../../lib/labs-seen-write";
+import { agentsHighlightsLabsSource } from "../../lib/labs-agents-highlights";
 import { integrationsV2LabsSource } from "../../lib/labs-integrations-v2";
-import { todosV2LabsSource } from "../../lib/labs-todos-v2";
-import { workGuideLabsSource } from "../../lib/labs-work-guide";
-import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
-import { terminalLabsSource } from "../../lib/labs-terminal";
+import { getTasksKernelState, subscribeTasksKernelState, tasksKernelLabsSource } from "../../lib/labs-tasks-kernel";
+import { SIDEBAR_KEEP_PLACE_ID, sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
+import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
+import { getTodosV2State, subscribeTodosV2State, todosV2LabsSource } from "../../lib/labs-todos-v2";
+import { sameManager, shownManager, useChosenManager, useKnownDefault } from "../../lib/manager-choice";
+import { navigate } from "../../lib/router";
+import { settingsHref } from "../../lib/settings-href";
+import { useStore } from "../../lib/store";
+import { TERMINAL_LABS_FIELD, terminalLabsSource } from "../../lib/labs-terminal";
 import { Dialog, Loading } from "../../ui/atoms";
+import { Icon } from "../../ui/icons";
 import { ConfigurationForm } from "./configuration/ConfigurationForm";
-import { Group, SettingsHint } from "./SettingsParts";
+import { Group, Pill, SettingsHint } from "./SettingsParts";
+import { useSpiedSection } from "./spied-section";
+import { TasksKernelModules } from "./TasksKernelModules";
+import { TodosV2AttentionPrefs } from "./TodosV2AttentionPrefs";
 
 export interface LabsModule {
   source: ConfigurationSource;
   guidance?: ConfigurationGuidance;
 }
 
-const defaultModules: readonly LabsModule[] = [{ source: terminalLabsSource() }];
+const terminal = terminalLabsSource();
+const keepPlace = sidebarKeepPlaceLabsSource();
+const assistantSources = {
+  todos_v2: todosV2LabsSource,
+  tasks_kernel: tasksKernelLabsSource,
+  integrations_v2: integrationsV2LabsSource,
+  timeline_highlights: timelineHighlightsLabsSource,
+  agents_highlights: agentsHighlightsLabsSource,
+};
 
-// These fields follow the selected manager. The browser-local experiments below render
-// immediately, even while the roster is resolving the default manager.
-function AssistantLabsSettings() {
-  const chosen = useChosenManager();
-  const knownDefault = useKnownDefault();
-  const manager = chosen ?? knownDefault;
-  if (!manager) return <Loading />;
+function TodosV2AfterFields({ manager }: { manager: string }) {
+  useModuleStates();
+  const kernelSnap = useSyncExternalStore(
+    subscribeTasksKernelState,
+    () => getTasksKernelState(manager),
+    () => null,
+  );
+  const todosSnap = useSyncExternalStore(
+    subscribeTodosV2State,
+    () => getTodosV2State(manager),
+    () => null,
+  );
+  const storeAssistant = useStore((s) => s.assistant);
+  const fallbackMatches = storeAssistant !== null && sameManager(storeAssistant.manager ?? shownManager(), manager);
+  const kernelOn = kernelSnap ? kernelSnap.enabled : fallbackMatches && storeAssistant.tasks_kernel === true;
+  const todosOn = todosSnap ? todosSnap.enabled : fallbackMatches && storeAssistant.todos_v2 === true;
+
+  if (kernelOn && moduleOn("task-workspace")) {
+    if (!todosOn) return null;
+    const target = `${settingsHref("task-workspace", null, false)}#attention-prefs`;
+    return (
+      <div data-todos-v2-attention-moved="" className="border-t border-line bg-inset">
+        <a
+          href={BASE + target}
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+            e.preventDefault();
+            navigate(target);
+          }}
+          className="flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-meta text-ink">{t("settings-labs.todos_v2_prefs_title")}</div>
+            <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-labs.todos_v2_prefs_moved_hint")}</div>
+          </div>
+          <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
+        </a>
+      </div>
+    );
+  }
+
+  return <TodosV2AttentionPrefs manager={manager} />;
+}
+
+function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly LabId[] }) {
+  const card = (id: LabId, source: ConfigurationSource) => (
+    <div key={source.key} className="mb-6">
+      <ConfigurationForm
+        source={source}
+        fieldBadge={newIds.includes(id) ? {
+          id: id === TERMINAL_LABS_ID ? TERMINAL_LABS_FIELD : id,
+          content: <Pill tone="accent">{t("settings-labs.new_badge")}</Pill>,
+        } : undefined}
+        afterFields={
+          id === "todos_v2"
+            ? <TodosV2AfterFields manager={manager} />
+            : id === "tasks_kernel"
+              ? <TasksKernelModules manager={manager} />
+              : undefined
+        }
+      />
+    </div>
+  );
   return (
     <>
-      <div className="mb-6"><ConfigurationForm key={`work-guide:${manager}`} source={workGuideLabsSource(manager)} /></div>
-      <div className="mb-6"><ConfigurationForm key={`todos-v2:${manager}`} source={todosV2LabsSource(manager)} /></div>
-      <div className="mb-6"><ConfigurationForm key={`integrations-v2:${manager}`} source={integrationsV2LabsSource(manager)} /></div>
+      {manager ? ASSISTANT_LABS.map((id) => card(id, assistantSources[id](manager))) : <Loading />}
+      {card(TERMINAL_LABS_ID, terminal)}
+      <div key={SIDEBAR_KEEP_PLACE_ID} className="mb-6"><ConfigurationForm source={keepPlace} /></div>
     </>
   );
 }
 
-export function LabsSettings({ modules }: { modules?: readonly LabsModule[] } = {}) {
+function LabsVisit({ manager }: { manager: string }) {
+  const { ready, unseen, visible, seen, waiting, synced } = useLabsState();
+  // A visit is the page's time on screen; on Settings as one long page, the time its section is the one being read (it
+  // is drawn before the reader gets there, and stays after they leave).
+  const spied = useSpiedSection();
+  const here = spied === null || spied === "labs";
+  const [entry, setEntry] = useState<{ unseen: readonly LabId[]; remaining: LabId[]; synced: boolean } | null>(null);
+  if (here && entry === null && manager && ready) {
+    setEntry({ unseen, remaining: visible.filter((id) => !seen.includes(id) && !waiting.includes(id)), synced });
+  } else if (!here && entry !== null) setEntry(null);
+  useLayoutEffect(() => {
+    if (entry) void markLabsSeen(manager, entry.remaining, entry.synced);
+  }, [entry, manager]);
+  // what was new when the visit began stays marked through it; before one and after it, what is still unseen
+  return <LabCards manager={manager} newIds={entry ? entry.unseen : here ? undefined : unseen} />;
+}
+
+export function LabsSettings({ modules, trackVisit = true }: { modules?: readonly LabsModule[]; trackVisit?: boolean } = {}) {
+  const chosen = useChosenManager();
+  const knownDefault = useKnownDefault();
+  const manager = chosen ?? knownDefault;
   return (
     <>
       <Group anchor="labs" footer={t("settings-labs.scope_note")}>
         <SettingsHint>{t("settings-labs.intro")}</SettingsHint>
       </Group>
-      {!modules && <AssistantLabsSettings />}
-      {(modules ?? defaultModules).map(({ source, guidance }) => (
+      {modules ? modules.map(({ source, guidance }) => (
         <div key={source.key} className="mb-6">
           <ConfigurationForm source={source} guidance={guidance} />
         </div>
-      ))}
+      )) : trackVisit ? <LabsVisit key={manager} manager={manager} /> : <LabCards manager={manager} />}
     </>
   );
 }
@@ -59,7 +158,7 @@ export function LabsDialog({ open, onClose, modules }: { open: boolean; onClose:
   return (
     <Dialog open={open} onClose={onClose} title={t("settings-nav.tab_labs")} width={600}>
       <div data-labs-dialog className="-mb-6">
-        <LabsSettings modules={modules} />
+        <LabsSettings modules={modules} trackVisit={false} />
       </div>
     </Dialog>
   );

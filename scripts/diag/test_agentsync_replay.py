@@ -12,14 +12,49 @@ class AgentSyncReplayTests(unittest.TestCase):
                                       for time, revisions in updates))
 
     def replay_messages(self, *updates):
+        return self.replay_bytes("".join(
+            json.dumps({"t": time, "msg": message}, ensure_ascii=False) + "\n" for time, message in updates
+        ).encode("utf-8"))
+
+    def replay_bytes(self, recording_bytes):
         script = Path(__file__).with_name("agentsync_replay.py")
         with tempfile.TemporaryDirectory() as directory:
             recording = Path(directory) / "push.jsonl"
-            recording.write_text("".join(
-                json.dumps({"t": time, "msg": message}) + "\n" for time, message in updates
-            ))
+            recording.write_bytes(recording_bytes)
             return subprocess.run([sys.executable, "-B", str(script), str(recording)], capture_output=True,
                                   text=True, timeout=10)
+
+    def test_bad_recording_reports_physical_line_without_a_partial_summary(self):
+        prefix = (
+            '{"t":0,"msg":{"type":"hello"}}\n'
+            '{"t":1000,"msg":{"type":"revs","machine_id":"fixture","revs":{"a":1}}}\n'
+            '{"t":2000,"msg":{"type":"revs","machine_id":"fixture","revs":{"a":2}}}\n'
+        )
+        for broken in ('{"t":3000,"msg":"fixture-private', 'null', '{"t":"later","msg":{}}',
+                       '{"t":3000,"msg":[]}', '{"t":3000,"msg":{"type":"sessions","machine_id":"fixture","sessions":[null]}}',
+                       '{"t":3000,"msg":{"type":"revs","machine_id":"fixture","revs":[1]}}'):
+            with self.subTest(broken=broken):
+                result = self.replay_bytes((prefix + broken).encode("utf-8"))
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "invalid push recording at line 4\n")
+
+        result = self.replay_bytes(prefix.encode("utf-8") + b'{"t":3000,"msg":{"type":"\xff"}}\n')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "invalid push recording at line 4\n")
+
+    def test_utf8_session_keys_remain_distinct(self):
+        result = self.replay((0, {"café": 1, "caffè": 1}), (30000, {"café": 2, "caffè": 2}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 transcript changes over 0.0 min in 2 sessions", result.stdout)
+
+    def test_other_pushes_do_not_need_session_fields(self):
+        result = self.replay_messages((0, {"type": "hello"}),
+                                      (1000, {"type": "revs", "machine_id": "fixture", "revs": {"a": 1}}),
+                                      (2000, {"type": "revs", "machine_id": "fixture", "revs": {"a": 2}}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 transcript changes", result.stdout)
 
     def test_zero_span_keeps_counts_without_rates(self):
         for initial, changed in [({"a": 1}, {"a": 2}), ({"a": 1, "b": 1}, {"a": 2, "b": 2})]:

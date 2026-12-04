@@ -215,10 +215,13 @@ func (t *tracker) notSent(r *voiceRun, f sendFail) {
 	c := t.c
 	r.Code, r.Message, r.Draft, r.Clearable = f.code, f.reason, f.draft, f.clearable
 	r.resendable = f.resendable
-	t.set(r, f.state)
-	c.tell(r, plainWords(prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(c.language()), Code: f.prompt, Task: r.task,
-		Reason: f.reason, Plan: f.plan, To: c.target.to(), Resend: f.resendable})), true, false)
+	notify := func() {
+		t.set(r, f.state)
+		c.tell(r, plainWords(prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: string(c.language()), Code: f.prompt, Task: r.task,
+			Reason: f.reason, Plan: f.plan, To: c.target.to(), Resend: f.resendable})), true, false)
+	}
 	if !f.resendable {
+		notify()
 		return
 	}
 	select {
@@ -230,6 +233,9 @@ func (t *tracker) notSent(r *voiceRun, f sendFail) {
 			}
 		}
 		t.refused[r.ID] = r
+		// A tap can arrive as soon as the refusal is visible. Publish it on the same
+		// queue that owns the run so resend cannot overtake registration or delivery.
+		notify()
 	}:
 	case <-c.ctx.Done():
 	}
@@ -308,14 +314,18 @@ func (t *tracker) sendTo(ctx context.Context, r *voiceRun, opts sendOpts) error 
 	if sess != nil {
 		r.rev = sess.Rev
 	}
+	watch := r.Base
 	if r.Base == 0 {
-		base, err := hub.lastSeq(ctx, r.MachineID, r.SessionID)
+		base, tail, history, committed, err := hub.lastBase(ctx, r.MachineID, r.SessionID)
 		if err != nil {
 			t.c.logf("run %s: the conversation's last line: %s (its message is found from the start)", r.ID, hubOutcome(err))
 		}
-		r.Base = base
+		r.Base, r.BaseHistory, watch = base, history, tail
+		if committed && len(r.MsgIDs) > 0 {
+			r.Probe = ""
+		}
 	}
-	t.link.watch(key, r.Base)
+	t.link.watch(key, watch)
 	sctx, cancel := context.WithTimeout(ctx, sendTimeout(sess))
 	defer cancel()
 	err := t.sendLogged(sctx, r, opts)
@@ -390,7 +400,8 @@ func (t *tracker) resend(id, clearDraft string) {
 // QuietGrace and a turn that ended before it are measured from Started), after the conversation's last line then
 // (Base 0: sendTo reads it again).
 func (r *voiceRun) restart(now time.Time) {
-	r.Started, r.Base, r.rev, r.checked = now, 0, 0, time.Time{}
+	r.Started, r.checked = now, time.Time{}
+	r.Base, r.rev, r.readRev = 0, 0, 0
 	r.Seen, r.ended, r.notFound, r.waiting, r.unsent = false, false, false, false, false
 }
 

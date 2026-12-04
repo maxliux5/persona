@@ -16,12 +16,17 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.navigation.MessageJumps
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
+import persona.core.domain.engines.Engines
+import persona.core.domain.engines.HostAbilitiesSnapshot
+import persona.core.domain.engines.canRenameTab
 import persona.core.domain.lines.isLiveStatus
 import persona.core.domain.sort.AgentSession
 import persona.core.domain.sort.ChildRollupKind
@@ -31,10 +36,14 @@ import persona.core.domain.sort.childRollup
 import persona.core.domain.sort.canAttach
 import persona.core.domain.sort.canClose
 import persona.core.domain.sort.canInterrupt
+import persona.core.domain.sort.isBackgroundOnly
 import persona.core.domain.sort.canRename
 import persona.core.domain.sort.canTerminal
 import persona.core.domain.sort.closeConfirmation
 import persona.core.domain.sort.deleteConfirmation
+import persona.core.domain.sort.displayTabName
+import persona.core.domain.sort.displayTitle
+import persona.core.domain.sort.displayTitleDetail
 import persona.core.domain.sort.isRex
 import persona.core.domain.sort.isTern
 import persona.core.domain.sort.resumeCommand
@@ -44,7 +53,14 @@ import persona.core.domain.sort.source
 import persona.core.domain.sort.sourceSubtitle
 import persona.core.domain.sort.TerminalResume
 import persona.core.domain.sort.terminalResume
+import persona.core.domain.sort.usesUnifiedHerdrRename
 import persona.core.domain.sort.worktreeKind
+
+/**
+ * Latest terminal-host abilities reported by `GET /machines/{mid}/panes` across online computers (#17053).
+ * Defaults to [HostAbilitiesSnapshot.EMPTY], which falls back to legacy host abilities for older nodes and tests.
+ */
+val LocalHostAbilities = compositionLocalOf { HostAbilitiesSnapshot.EMPTY }
 
 @Composable
 internal fun ChatHeader(
@@ -83,6 +99,8 @@ internal fun ChatHeader(
     /** Explicit Codex takeover / continuation coordinator shared with the bottom read-only bar. */
     takeover: CodexTakeoverCoordinator? = null,
     menuOpen: MutableState<Boolean> = remember { mutableStateOf(false) },
+    /** Hub setting `use_herdr_tab_name`: promotes the herdr tab name to title and merges Rename into one Name field (#13899). */
+    preferHerdrTabName: Boolean = false,
     /** All known computers, for cross-machine origin chips in Session Overview. */
     machines: List<Machine> = emptyList(),
     /** Folded child sessions (same-machine + cross-machine) for Session Overview and subagent rollup. */
@@ -101,6 +119,11 @@ internal fun ChatHeader(
     onOpenSubagentsHandled: () -> Unit = {},
     /** Reports when Session Overview is open so child sessions can refresh on demand. */
     onOverviewVisible: (Boolean) -> Unit = {},
+    assistantManagement: AssistantManagement? = null,
+    topicsState: ConversationTopicsUiState? = null,
+    topicsActions: ConversationTopicsActions? = null,
+    onJumpToMessage: ((String) -> Unit)? = null,
+    hostAbilities: HostAbilitiesSnapshot = LocalHostAbilities.current,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     var menu by menuOpen
@@ -138,6 +161,17 @@ internal fun ChatHeader(
     val peers = remember(session, sessions) { spaceCompanions(session, sessions) }
     val places = remember(session, peers) { companionPlaces(session, peers) }
     val subagentRollup = remember(session, childRows) { session?.let { childRollup(it, childRows) } }
+    val topicsController = rememberConversationTopicsController(
+        session = session?.key,
+        isAssistant = session?.assistant == true && topicsState == null,
+        api = assistantManagement,
+        connection = overviewConnection,
+        features = LocalHubFeatures.current,
+    )
+    val observedTopicsState = topicsController?.state?.collectAsStateWithLifecycle()?.value
+    val effectiveTopicsState = topicsState ?: observedTopicsState ?: ConversationTopicsUiState.Hidden
+    val effectiveTopicsActions = topicsActions ?: topicsController?.actions() ?: ConversationTopicsActions()
+    val topicsBadge = effectiveTopicsState.toBadge()
     val subagentOpener = onOpenSubagent ?: onOpenSession
     val linkTitle = connectionTitle(connection)
     val online = connection == null || connection == ConnectionState.Online
@@ -165,7 +199,7 @@ internal fun ChatHeader(
     // While the hub is out of reach the status line under the title says so ("Waiting for network" / "Connecting…" / "Updating…") instead of
     // the session's state, which may be stale; it is back the moment the connection is.
     ChatTopBar(
-        title = session?.displayTitle ?: stringResource(R.string.chat_chrome_title_default), onBack = onBack,
+        title = session?.displayTitle(preferHerdrTabName) ?: stringResource(R.string.chat_chrome_title_default), onBack = onBack,
         status = if (linkTitle != null) null else status,
         statusText = linkTitle ?: when (line?.kind) {
             StatusLineKind.Ended -> stringResource(if (statusState.replaced) R.string.chat_chrome_status_replaced else R.string.chat_chrome_status_ended)
@@ -187,8 +221,8 @@ internal fun ChatHeader(
                 else -> status.localizedLabel
             }
         },
-        source = session?.let { chatPlace(it, machine?.displayName, it.sourceSubtitle?.text()) },
-        sourceShort = session?.let { chatPlace(it, machine?.displayName, it.sourceSubtitle?.text(), short = true) },
+        source = session?.let { chatPlace(it, machine?.displayName, it.sourceSubtitle?.text(), preferHerdrTabName = preferHerdrTabName) },
+        sourceShort = session?.let { chatPlace(it, machine?.displayName, it.sourceSubtitle?.text(), short = true, preferHerdrTabName = preferHerdrTabName) },
         busy = connection in setOf(ConnectionState.Connecting, ConnectionState.Updating),
         // Glass's title opens Session Info, as iOS's (#4339 C4), or why the hub is out of reach while it is; Brief and
         // Board keep the status sheet.
@@ -225,6 +259,10 @@ internal fun ChatHeader(
                 badge = subagentRollup.kind == ChildRollupKind.NeedsYou,
                 count = subagentRollup.count,
             )
+        }
+        // Conversation Topics entry badge (Assistant conversations only; zero presence when empty or unavailable).
+        if (session?.assistant == true) {
+            ConversationTopicsEntryButton(topicsBadge, onClick = { scrollToSubagents = false; dialog = "info" })
         }
         actions()
         // The permission mode, always in view and changed here (#3957, iOS #3719).
@@ -296,9 +334,11 @@ internal fun ChatHeader(
             ))
         }
         if (linkTitle != null) add(JAction(linkTitle) { dialog = "connection" })
-        add(JAction(stringResource(R.string.chat_chrome_interrupt), enabled = canAct && session?.status in listOf("working", "blocked") && session?.canInterrupt != false) {
-            state.run(session!!, ChatAction.Interrupt)
-        })
+        if (showChatInterruptAction(session)) {
+            add(JAction(stringResource(R.string.chat_chrome_interrupt), enabled = canAct && session?.status in listOf("working", "blocked") && session?.canInterrupt != false) {
+                state.run(session!!, ChatAction.Interrupt)
+            })
+        }
         add(JAction(stringResource(R.string.chat_chrome_rename), PhIcons.NotePencil, enabled = canRename) {
             title = session!!.title; tabName = session.slotName.orEmpty(); dialog = "rename"
         })
@@ -334,21 +374,38 @@ internal fun ChatHeader(
         })
     }
     when (dialog) {
-        "rename" -> JDialog(onDismiss = { dialog = null }, title = stringResource(R.string.chat_chrome_rename),
-            text = chatRenameNote(session)?.let { stringResource(it) },
-            confirm = stringResource(R.string.chat_chrome_save) to { dialog = null; state.rename(session!!, title, tabName) },
-            confirmEnabled = canRename && session?.let { SessionRename.changes(it, title, tabName).changed } == true,
-            content = {
-                Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
-                    if (!session?.paneId.isNullOrBlank()) JTextField(tabName, { tabName = it }, singleLine = true,
-                        label = stringResource(when {
-                            session?.isTern == true -> R.string.chat_chrome_tab_name_tern
-                            session?.isRex == true -> R.string.chat_chrome_tab_name_rex
-                            else -> R.string.chat_chrome_tab_name
-                        }))
-                    JTextField(title, { title = it }, label = stringResource(R.string.chat_chrome_session_name), singleLine = true)
-                }
-            })
+        "rename" -> {
+            val canRenameTab = session?.canRenameTab(hostAbilities) == true
+            val unified = canRenameTab && session?.usesUnifiedHerdrRename(preferHerdrTabName) == true
+            val engineName = session?.let(Engines::sessionEngineName) ?: Engines.DEFAULT
+            JDialog(onDismiss = { dialog = null }, title = stringResource(R.string.chat_chrome_rename),
+                // the engine the tab is in, by name (#17054): herdr, Orca, Herdr App
+                text = chatRenameNote(session, unified = unified, canRenameTab = canRenameTab)?.let { stringResource(it, engineName) },
+                confirm = stringResource(R.string.chat_chrome_save) to {
+                    dialog = null
+                    if (unified) state.renameUnified(session!!, tabName, canRenameTab = canRenameTab)
+                    else state.rename(session!!, title, if (canRenameTab) tabName else null, canRenameTab = canRenameTab)
+                },
+                confirmEnabled = canRename && session?.let {
+                    if (unified) SessionRename.unifiedChanges(it, tabName, canRenameTab = canRenameTab).changed
+                    else SessionRename.changes(it, title, tabName, canRenameTab = canRenameTab).changed
+                } == true,
+                content = {
+                    Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
+                        if (unified) {
+                            JTextField(tabName, { tabName = it }, singleLine = true, label = stringResource(R.string.chat_chrome_name))
+                        } else {
+                            if (canRenameTab) JTextField(tabName, { tabName = it }, singleLine = true,
+                                label = stringResource(when {
+                                    session?.isTern == true -> R.string.chat_chrome_tab_name_tern
+                                    session?.isRex == true -> R.string.chat_chrome_tab_name_rex
+                                    else -> R.string.chat_chrome_tab_name
+                                }, engineName))
+                            JTextField(title, { title = it }, label = stringResource(R.string.chat_chrome_session_name), singleLine = true)
+                        }
+                    }
+                })
+        }
         // The same words as the Agents list's long press and swipe (core:domain closeConfirmation).
         // Keep or remove the worktree Persona made for it, when it worked in one (#4532); removed once it is gone.
         "close", "delete" -> session?.let { target ->
@@ -397,6 +454,10 @@ internal fun ChatHeader(
                 },
                 onOpenBackground = onOpenBackgroundDestination,
                 onStopLoop = onStopLoop,
+                preferHerdrTabName = preferHerdrTabName,
+                topicsState = effectiveTopicsState,
+                topicsActions = effectiveTopicsActions,
+                onJumpToMessage = onJumpToMessage ?: { itemId -> MessageJumps.request(target.machineId, target.sessionId, itemId) },
                 onDismiss = {
                     savedOverviewIndex = 0
                     savedOverviewOffset = 0
@@ -412,9 +473,10 @@ internal fun ChatHeader(
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp), contentPadding = PaddingValues(bottom = 16.dp.dense)) {
                 items(peers, key = { it.key.path }) { peer ->
                     val place = places[peer.key]
-                    val where = peer.slotName ?: peer.agentLabel
+                    val primaryPeerTab = peer.displayTabName(preferHerdrTabName)
+                    val where = if (primaryPeerTab != null) peer.displayTitleDetail(preferHerdrTabName) ?: peer.agentLabel else peer.slotName ?: peer.agentLabel
                     // the launcher says so; the panes it split off sit one step in, as on the Agents list (#2515)
-                    JRow(peer.displayTitle,
+                    JRow(peer.displayTitle(preferHerdrTabName),
                         modifier = if (place == CompanionPlace.Branch) Modifier.padding(start = Tokens.Space.l) else Modifier,
                         subtitle = if (place == CompanionPlace.Launcher) stringResource(R.string.chat_tabs_launcher_subtitle, where) else where,
                         leading = { JStatusDot(Status.entries.firstOrNull { it.name == peer.agentState.name } ?: Status.Unknown) },
@@ -439,8 +501,14 @@ internal fun ChatHeader(
  * list's `renameNote`). None for a session without a terminal (a runtime's, #6294), which has neither.
  */
 @StringRes
-internal fun chatRenameNote(session: Session?): Int? = when {
+internal fun chatRenameNote(
+    session: Session?,
+    unified: Boolean = false,
+    canRenameTab: Boolean = session == null || session.canRenameTab(),
+): Int? = when {
     session?.canTerminal == false -> null
+    session != null && !canRenameTab -> null
+    unified -> R.string.chat_chrome_rename_text_unified
     session?.isTern == true -> R.string.chat_chrome_rename_text_tern
     session?.isRex == true -> R.string.chat_chrome_rename_text_rex
     else -> R.string.chat_chrome_rename_text
@@ -485,9 +553,9 @@ internal fun headerStatus(state: StatusLineState, session: Session?): Status {
 @Composable
 internal fun ChatSlimHeader(
     session: Session?, statusState: StatusLineState, connection: ConnectionState?, onBack: () -> Unit,
-    onMore: (() -> Unit)? = null, onOpen: () -> Unit,
+    onMore: (() -> Unit)? = null, preferHerdrTabName: Boolean = false, onOpen: () -> Unit,
 ) {
-    val title = session?.displayTitle ?: stringResource(R.string.chat_chrome_title_default)
+    val title = session?.displayTitle(preferHerdrTabName) ?: stringResource(R.string.chat_chrome_title_default)
     val link = connectionTitle(connection)
     val haptics = rememberHaptics()
     ChatSlimBar(title, stringResource(R.string.chat_chrome_slim_open, link ?: title), onOpen = { haptics(Haptic.Tap); onOpen() },
@@ -504,13 +572,23 @@ internal val QuietStatuses = setOf(Status.Idle, Status.Offline, Status.Unknown)
 /**
  * Where a conversation runs, as the line under its title says it (iOS `devSubtitle`, #4339 C4): its [source] first (a
  * Codex app-server, Codex history or an agent runtime, `sourceSubtitle` in words), then the computer and "space › tab".
+ * When [preferHerdrTabName] promotes the herdr tab name to the main title, the CLI title moves to this detail line and
+ * the tab name is not repeated after the space (#13899).
  * Never the working directory, which DESIGN_SYSTEM.md 5.6 keeps off primary screens; null when there is nothing to say.
  */
-internal fun chatPlace(session: Session, machine: String?, source: String? = null, short: Boolean = false): String? {
-    val place = listOfNotNull(session.spaceName?.takeIf(String::isNotBlank), session.slotLabel).joinToString(" › ")
+internal fun chatPlace(
+    session: Session, machine: String?, source: String? = null, short: Boolean = false,
+    preferHerdrTabName: Boolean = false,
+): String? {
+    val primaryTab = session.displayTabName(preferHerdrTabName)
+    val cliTitle = session.displayTitleDetail(preferHerdrTabName)
+    val place = listOfNotNull(
+        session.spaceName?.takeIf(String::isNotBlank),
+        if (primaryTab != null) null else session.slotLabel,
+    ).joinToString(" › ")
     // [short], for a line too narrow for all of it: the place without the computer, or the computer when there is no place.
     val computer = machine?.takeIf { it.isNotBlank() && (!short || place.isEmpty()) }
-    return listOfNotNull(source?.takeIf(String::isNotBlank), computer, place.takeIf(String::isNotEmpty))
+    return listOfNotNull(cliTitle, source?.takeIf(String::isNotBlank), computer, place.takeIf(String::isNotEmpty))
         .joinToString(" · ").takeIf(String::isNotEmpty)
 }
 
@@ -528,3 +606,6 @@ internal fun workedSince(agent: AgentSession?, turnStart: java.time.Instant?): j
 /** Whole minutes from [since] to [now], null under one minute or without a start. */
 internal fun workedMinutes(since: java.time.Instant?, now: java.time.Instant): Long? =
     since?.let { java.time.Duration.between(it, now).toMinutes() }?.takeIf { it >= 1 }
+
+/** Background-only sessions have no foreground turn to interrupt (aligned with Web #17647 / #17656). */
+internal fun showChatInterruptAction(session: Session?): Boolean = session?.isBackgroundOnly() != true

@@ -130,7 +130,7 @@ func serverSlots() []serverSlot {
 			return h.AddHubRoute(name, func(http.ResponseWriter, *http.Request) {})
 		}, func(k *Kernel, name string) bool { _, ok := k.HubRoute(name); return ok }},
 		{"tool", func(i *modapi.Info, name string) { i.MCPTools = []string{name} }, func(h modapi.Host, name string) error {
-			return h.AddMCPTool(name, "test", json.RawMessage(`{"type":"object"}`), func(context.Context, string, string, json.RawMessage) (string, error) { return "", nil })
+			return h.AddMCPTool(modapi.MCPTool{Name: name, Description: "test", InputSchema: modapi.ToolSchema(`{"type":"object"}`), Run: func(context.Context, modapi.ToolCall) (modapi.ToolResult, error) { return modapi.ToolResult{}, nil }})
 		}, func(k *Kernel, name string) bool { _, ok := k.MCPTool(name); return ok }},
 		{"job", func(i *modapi.Info, name string) { i.BackgroundJobs = []string{name} }, func(h modapi.Host, name string) error {
 			return h.AddBackgroundJob(name, func(context.Context) error { return nil })
@@ -262,7 +262,7 @@ func TestTwoModulesCannotShareASlot(t *testing.T) {
 
 func TestNilKernelHasNothing(t *testing.T) {
 	var k *Kernel
-	if k.Loaded("a") || k.Modules() != nil || k.Skipped("a") != "" {
+	if k.Loaded("a") || k.Modules() != nil || k.OptIn() != nil || k.Skipped("a") != "" {
 		t.Fatal("a nil kernel answered")
 	}
 	if _, ok := k.Setting("x"); ok {
@@ -312,5 +312,106 @@ func TestDuplicateIDKeepsTheFirst(t *testing.T) {
 	k := New([]modapi.Module{full("a"), full("a")}, nil, t.Logf)
 	if !k.Loaded("a") || k.Skipped("a") != "" || len(k.Modules()) != 1 {
 		t.Fatalf("loaded %+v, skipped %q", k.Modules(), k.Skipped("a"))
+	}
+}
+
+type fakeRunner struct{ modapi.ScheduleFactsRunner }
+type fakeFeedPort struct{ modapi.FeedPort }
+type fakePromptPort struct{ modapi.PromptPort }
+
+// NewWithPorts hands narrow core ports to Host during registration and serves the module's registered Runner.
+func TestNewWithPortsServesPortsAndRunner(t *testing.T) {
+	wantFeed := fakeFeedPort{}
+	wantPrompt := fakePromptPort{}
+	wantRunner := fakeRunner{}
+	var gotFeed modapi.FeedPort
+	var gotPrompt modapi.PromptPort
+	m := fake{info: info("b", "x.b"), reg: func(h modapi.Host) error {
+		gotFeed, gotPrompt = h.Feed(), h.Prompts()
+		if err := h.AddSetting(setting("x.b")); err != nil {
+			return err
+		}
+		return h.AddScheduleFacts(modapi.ScheduleFacts{
+			Setting: "x.b",
+			Waits:   func(json.RawMessage) modapi.WaitRules { return rules{} },
+			Runner:  wantRunner,
+		})
+	}}
+	k := NewWithPorts([]modapi.Module{m}, nil, modapi.Ports{Feed: wantFeed, Prompts: wantPrompt}, t.Logf)
+	if !k.Loaded("b") || gotFeed != wantFeed || gotPrompt != wantPrompt {
+		t.Fatalf("ports not forwarded: loaded=%v feed=%v prompt=%v", k.Loaded("b"), gotFeed, gotPrompt)
+	}
+	f, ok := k.ScheduleFacts()
+	if !ok || f.Runner != wantRunner {
+		t.Fatalf("runner not served: ok=%v runner=%v", ok, f.Runner)
+	}
+}
+
+// AddMCPTool's refusals keep their wording whatever shape the tool value has (#15397): a tool the manifest does not
+// name, a tool with no handler (modapi.Tool with a nil run gives one), a tool added twice.
+func TestAddMCPToolRefusalsKeepTheirText(t *testing.T) {
+	run := func(context.Context, modapi.ToolCall) (modapi.ToolResult, error) { return modapi.ToolResult{}, nil }
+	var got []string
+	m := plainModule("tool-refusals")
+	m.info.MCPTools = []string{"declared", "typed"}
+	m.reg = func(h modapi.Host) error {
+		for _, tool := range []modapi.MCPTool{
+			{Name: "undeclared", Run: run},
+			{Name: "declared"},
+			modapi.Tool[struct{}]("typed", "", nil, nil),
+			{Name: "declared", Run: run},
+			{Name: "declared", Run: run},
+		} {
+			if err := h.AddMCPTool(tool); err != nil {
+				got = append(got, err.Error())
+			}
+		}
+		return nil
+	}
+	k := New([]modapi.Module{m}, nil, t.Logf)
+	want := []string{`tool "undeclared" is not in the manifest's mcp_tools`, `tool "declared" needs a handler`, `tool "typed" needs a handler`, `tool "declared" added twice`}
+	if !slices.Equal(got, want) {
+		t.Fatalf("refusals = %q, want %q", got, want)
+	}
+	if tools := k.MCPTools(); len(tools) != 1 || tools[0].Name != "declared" {
+		t.Fatalf("tools = %+v, want the one accepted tool", tools)
+	}
+}
+
+func TestManifestDefaultValidationAndOptIn(t *testing.T) {
+	omitted := plainModule("def-omitted")
+	on := plainModule("def-on")
+	on.info.Default = modapi.DefaultOn
+	off := plainModule("def-off")
+	off.info.Default = modapi.DefaultOff
+	invalid := plainModule("def-invalid")
+	invalid.info.Default = modapi.Default("sometimes")
+
+	mods := []modapi.Module{omitted, on, off, invalid}
+
+	// New (Off == nil) loads every valid module regardless of default, and rejects invalid default values.
+	k := New(mods, nil, t.Logf)
+	for _, id := range []string{"def-omitted", "def-on", "def-off"} {
+		if !k.Loaded(id) {
+			t.Errorf("%s not loaded: %q", id, k.Skipped(id))
+		}
+	}
+	if k.Loaded("def-invalid") || !strings.Contains(k.Skipped("def-invalid"), `default "sometimes"`) {
+		t.Fatalf("invalid default: loaded=%v skipped=%q", k.Loaded("def-invalid"), k.Skipped("def-invalid"))
+	}
+	if !slices.Equal(k.OptIn(), []string{"def-off"}) {
+		t.Fatalf("OptIn() = %v, want [def-off]", k.OptIn())
+	}
+
+	// Off switches off a "default": "off" module, and OptIn still reports it so the switch can turn it back on.
+	kOff := New(mods, func(id string) bool { return id == "def-off" }, t.Logf)
+	if !kOff.Loaded("def-omitted") || !kOff.Loaded("def-on") {
+		t.Fatalf("default-on modules not loaded: omitted=%v on=%v", kOff.Loaded("def-omitted"), kOff.Loaded("def-on"))
+	}
+	if kOff.Loaded("def-off") || kOff.Skipped("def-off") != "switched off" {
+		t.Fatalf("def-off switched off: loaded=%v skipped=%q", kOff.Loaded("def-off"), kOff.Skipped("def-off"))
+	}
+	if !slices.Equal(kOff.OptIn(), []string{"def-off"}) {
+		t.Fatalf("kOff.OptIn() = %v, want [def-off]", kOff.OptIn())
 	}
 }

@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -23,9 +24,6 @@ type memoryEntrySource interface {
 func (s *Service) memoryEntrySrc() memoryEntrySource {
 	if s.memoryEntries != nil {
 		return s.memoryEntries
-	}
-	if s.store == nil {
-		return nil
 	}
 	st, _ := s.store().(memoryEntrySource)
 	return st
@@ -161,6 +159,8 @@ type memoryExtensionEntry struct {
 	// a standing entry goes to a standing channel (memoryExtensionBatch.standingOnly); the others come in by relevance
 	// (their subjects or text) in a recall, a hand-off or the Inbox.
 	Standing bool
+	// Rank is the extension's importance rank (0..1000), used to order recall and entity-triggered matches.
+	Rank int
 }
 
 // memoryExtensionBatch is what a source hands over at once. Tagged says the extension that wrote the entries sets
@@ -172,6 +172,25 @@ type memoryExtensionBatch struct {
 	Tagged  bool
 	// Names are the names of the extensions whose entries these are, for the Inbox's background block.
 	Names []string
+	// StandingBytes is the standing budget the extension stated (standing_bytes, the largest of its pages and of the
+	// sources); 0: none stated.
+	StandingBytes int
+}
+
+// standingBudget is the bytes of b's standing entries a standing channel carries (#15312), with owner the owner's
+// choice (assistant.memory_extension_standing_bytes: 4096, 8192 or 16384; anything else is the default 4096): what the
+// extension stated, at most the larger of owner and memoryExtensionStandingMost, else owner. So the default choice
+// keeps the budgets from before the choice existed (4096 unless stated, a stated one up to 8192), and a larger choice
+// lets an extension that states none, or states more, carry up to that choice. It is the extension's own, never spent
+// by the ledger's entries.
+func (b memoryExtensionBatch) standingBudget(owner int) int {
+	if !slices.Contains(memoryExtensionStandingOptions, owner) {
+		owner = memoryExtensionStandingDefault
+	}
+	if b.StandingBytes <= 0 {
+		return owner
+	}
+	return min(b.StandingBytes, max(owner, memoryExtensionStandingMost))
 }
 
 // memoryExtensionSource hands the assembler the memory extension's entries: personal says the receiver may see what
@@ -199,7 +218,7 @@ func (s *Service) memoryExtensionEntries(ctx context.Context, personal bool) mem
 func (b memoryExtensionBatch) assistantEntries() []proto.AssistantEntry {
 	out := make([]proto.AssistantEntry, 0, len(b.Entries))
 	for _, e := range b.Entries {
-		out = append(out, proto.AssistantEntry{ID: memoryExtensionIDPrefix + e.ID, Text: e.Text, OriginSpace: e.OriginSpace,
+		out = append(out, proto.AssistantEntry{ID: proto.AssistantEntryID(memoryExtensionIDPrefix + e.ID), Text: e.Text, OriginSpace: e.OriginSpace,
 			Category: e.Categories, Tag: e.Tags, Scope: proto.AssistantEntryScope{Executor: "any", Personal: true}, Status: "active"})
 	}
 	return out
@@ -229,7 +248,7 @@ func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(pro
 }
 
 // memorySources are the assembler's sources together, oldest first: the memory extension's entries, then the
-// ledger's, so a budget taken newest first goes to the ledger first. Each entry is seen by its own source's rules.
+// ledger's. Each entry is seen by its own source's rules and spends its own source's budget (assembleEntries).
 func (s *Service) memorySources(ctx context.Context, ledger []proto.AssistantEntry, ext memoryExtensionBatch) ([]proto.AssistantEntry, func(proto.AssistantEntry) infoUse) {
 	extEntries := ext.assistantEntries()
 	if len(extEntries) == 0 {
@@ -238,7 +257,7 @@ func (s *Service) memorySources(ctx context.Context, ledger []proto.AssistantEnt
 	ledgerUse, extUse := s.memoryEntryUses(ctx, ledger), s.memoryExtensionUses(ctx, ext.Tagged)
 	all := append(extEntries, ledger...)
 	return all, func(e proto.AssistantEntry) infoUse {
-		if strings.HasPrefix(e.ID, memoryExtensionIDPrefix) {
+		if strings.HasPrefix(string(e.ID), memoryExtensionIDPrefix) {
 			return extUse(e)
 		}
 		return ledgerUse(e)

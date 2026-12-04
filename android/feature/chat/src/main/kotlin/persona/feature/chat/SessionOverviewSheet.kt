@@ -82,6 +82,8 @@ import persona.core.designsystem.rowPadding
 import persona.core.domain.sort.OverviewSubagent
 import persona.core.domain.sort.OverviewSubagentStatus
 import persona.core.domain.sort.buildOverviewSubagents
+import persona.core.domain.sort.displayTitle
+import persona.core.domain.sort.displayTitleDetail
 import persona.core.domain.sort.listedModes
 import persona.core.domain.sort.resumeCommand
 import java.time.Duration
@@ -112,6 +114,10 @@ internal fun SessionOverviewSheet(
     onOpenSubagent: ((SessionKey) -> Unit)? = null,
     onOpenBackground: ((BackgroundDestination) -> Unit)? = null,
     onStopLoop: (() -> Unit)? = null,
+    preferHerdrTabName: Boolean = false,
+    topicsState: ConversationTopicsUiState = ConversationTopicsUiState.Hidden,
+    topicsActions: ConversationTopicsActions = ConversationTopicsActions(),
+    onJumpToMessage: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val copyText = rememberCopy()
@@ -119,6 +125,8 @@ internal fun SessionOverviewSheet(
     val uriHandler = LocalUriHandler.current
     val features = LocalHubFeatures.current
     val exact = "sessions_lookup" in features
+    val topicsDialogs = rememberConversationTopicsDialogState()
+    val topicsItemCount = remember(topicsState) { conversationTopicsItemCount(topicsState) }
     var info by remember(session.key) { mutableStateOf<SessionInfo?>(null) }
     var infoError by remember(session.key) { mutableStateOf<String?>(null) }
     var infoAttempt by remember(session.key) { mutableIntStateOf(0) }
@@ -195,9 +203,10 @@ internal fun SessionOverviewSheet(
     val subagentsSectionMounted = !subagents.isEmpty || loadingEmbeddedSubagents || failedEmbeddedSubagents
 
     // Keep the scroll request pending until the Subagents section header is actually mounted in the list.
-    LaunchedEffect(scrollToSubagents, subagentsSectionMounted, envRows.size, contextRows.size, info != null, infoError != null) {
+    LaunchedEffect(scrollToSubagents, subagentsSectionMounted, topicsItemCount, envRows.size, contextRows.size, info != null, infoError != null) {
         if (!scrollToSubagents || !subagentsSectionMounted) return@LaunchedEffect
         val index = computeSubagentsHeaderIndex(
+            topicsItemCount = topicsItemCount,
             hasExternalLink = effectiveSession.externalLink != null,
             hasDelegated = !effectiveSession.assistant,
             envRowCount = envRows.size,
@@ -222,12 +231,21 @@ internal fun SessionOverviewSheet(
                     verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
                 ) {
                     Text(
-                        session.displayTitle,
+                        session.displayTitle(preferHerdrTabName),
                         style = PersonaTheme.type.headline,
                         color = PersonaTheme.palette.ink,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    session.displayTitleDetail(preferHerdrTabName)?.let { cliTitle ->
+                        Text(
+                            cliTitle,
+                            style = PersonaTheme.type.caption,
+                            color = PersonaTheme.palette.ink2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     val status = Status.entries.firstOrNull { it.name == session.agentState.name }
                     Text(
                         listOfNotNull(
@@ -242,6 +260,16 @@ internal fun SessionOverviewSheet(
                     )
                 }
             }
+
+            // 0. Conversation Topics (Assistant conversations only; zero presence when empty)
+            conversationTopicsSection(
+                state = topicsState,
+                actions = topicsActions,
+                dialogs = topicsDialogs,
+                onJumpToMessage = onJumpToMessage,
+                onOpenTodo = onOpenTodo,
+                onDismissSheet = onDismiss,
+            )
 
             session.externalLink?.let { url ->
                 item(key = "external-link") {
@@ -460,9 +488,11 @@ internal fun SessionOverviewSheet(
             }
         }
     }
+    ConversationTopicsDialogs(topicsDialogs, topicsActions)
 }
 
 private fun computeSubagentsHeaderIndex(
+    topicsItemCount: Int,
     hasExternalLink: Boolean,
     hasDelegated: Boolean,
     envRowCount: Int,
@@ -470,7 +500,7 @@ private fun computeSubagentsHeaderIndex(
     hasInfoLoading: Boolean,
     contextRowCount: Int,
 ): Int {
-    var idx = 1 // header
+    var idx = 1 + topicsItemCount // header + Conversation Topics items (0 when empty)
     if (hasExternalLink) idx++
     if (hasDelegated) idx++
     idx += 1 + envRowCount // section-environment + rows

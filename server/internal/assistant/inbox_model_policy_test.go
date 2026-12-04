@@ -28,12 +28,20 @@ func (s originErrorStore) Setting(ctx context.Context, key string, out any) (boo
 // connector running. Embedding keeps this test double small while ToolAccess and CallTool are the policy boundary.
 type policyExtensions struct {
 	ExtensionTools
-	read  map[string]bool
-	calls []string
+	read       map[string]bool
+	connectors map[string]bool
+	calls      []string
+	results    map[string]proto.ToolResult
+	afterCall  func()
 }
 
-// ConnectorTool: none of its tools is a connector's.
-func (e *policyExtensions) ConnectorTool(string) bool { return false }
+func (e *policyExtensions) ConnectorTool(name string) bool {
+	if e.connectors != nil {
+		return e.connectors[name]
+	}
+	_, known := e.read[name]
+	return known
+}
 
 func (e *policyExtensions) ToolAccess(name string) (bool, bool) {
 	read, known := e.read[name]
@@ -45,6 +53,12 @@ func (e *policyExtensions) CallTool(_ context.Context, _, _, name string, _ json
 		return proto.ToolResult{}, false
 	}
 	e.calls = append(e.calls, name)
+	if e.afterCall != nil {
+		e.afterCall()
+	}
+	if result, ok := e.results[name]; ok {
+		return result, true
+	}
 	return proto.TextResult("read "+name, false), true
 }
 
@@ -77,7 +91,7 @@ func TestInboxModelOutboundToolsDenied(t *testing.T) {
 
 	own := []string{
 		"notify_user", "ask_user", "agent_start", "agent_send", "conversation_send",
-		"conversation_new", "task_plan", "schedule_followup", "urgent_call",
+		"conversation_new", "task_plan", "schedule_followup", "urgent_call", "model_probe", "launcher_import", "agent_modes",
 	}
 	for _, name := range own {
 		t.Run(name, func(t *testing.T) {
@@ -152,6 +166,75 @@ func TestInboxModelReadOnlyInvestigationAndSuggestion(t *testing.T) {
 	h.inbox.mu.Unlock()
 	if suggestion == nil || suggestion.Text != "Suggested reply" || len(lark.got) != 0 {
 		t.Fatalf("suggestion=%+v, outbound replies=%v", suggestion, lark.got)
+	}
+}
+
+func TestSourceOnlyInboxToolPolicy(t *testing.T) {
+	h, _, it := handledHub(t)
+	ext := &policyExtensions{read: map[string]bool{"lark_messages": true, "lark_chats": true, "lark_search": true}}
+	h.SetExtensions(ext)
+	h.setConfig(func(c *assistantwire.InboxConfig) {
+		c.Agent.ReadProfile = "source_only"
+		c.Agent.ConnectorTools = []string{"lark_messages", "lark_search"}
+	})
+	h.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
+	for _, name := range []string{
+		"kb_search", "kb_get", "kb_update", "conversation_read", "agent_read", "agents_list",
+		"lark_search", "lark_chats", "phone_calendar_events", "inbox_folders",
+	} {
+		res := h.mcpCallWithOrigin(t.Context(), "server", "s1", name, json.RawMessage(`{}`), true, OriginInbox)
+		if !res.IsError {
+			t.Errorf("source_only allowed %s: %+v", name, res)
+		}
+	}
+	if len(ext.calls) != 0 {
+		t.Fatalf("refused source_only connector calls executed: %v", ext.calls)
+	}
+	for _, name := range []string{"inbox_suggest", "inbox_draft"} {
+		if _, refused := h.inboxModelRefusal(t.Context(), "server", "s1", OriginInbox, name); refused {
+			t.Errorf("source_only refused the suggestion tool %s", name)
+		}
+	}
+	res := h.mcpCallWithOrigin(t.Context(), "server", "s1", "lark_messages", json.RawMessage(`{"chat_id":"synthetic-group"}`), true, OriginInbox)
+	if res.IsError || toolText(res) != "read lark_messages" || len(ext.calls) != 1 {
+		t.Fatalf("allowlisted source read: %+v, calls=%v", res, ext.calls)
+	}
+}
+
+func TestSourceOnlyInboxToolPolicyRejectsSubscriptionReads(t *testing.T) {
+	h, _, it := handledHub(t)
+	ext := &policyExtensions{
+		read:       map[string]bool{"subscription_get": true},
+		connectors: map[string]bool{"subscription_get": false},
+	}
+	h.SetExtensions(ext)
+	h.setConfig(func(c *assistantwire.InboxConfig) {
+		c.Agent.ReadProfile = "source_only"
+		c.Agent.ConnectorTools = []string{"subscription_get"}
+	})
+	h.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
+	res := h.mcpCallWithOrigin(t.Context(), "server", "s1", "subscription_get", json.RawMessage(`{}`), true, OriginInbox)
+	if !res.IsError {
+		t.Fatalf("source_only allowed a non-connector subscription read: %+v", res)
+	}
+	if len(ext.calls) != 0 {
+		t.Fatalf("refused subscription read executed: %v", ext.calls)
+	}
+}
+
+func TestUnknownInboxReadProfileFailsClosed(t *testing.T) {
+	h, _, it := handledHub(t)
+	ext := &policyExtensions{read: map[string]bool{"lark_messages": true}}
+	h.SetExtensions(ext)
+	h.setConfig(func(c *assistantwire.InboxConfig) {
+		c.Agent.ReadProfile = "misspelled"
+		c.Agent.ConnectorTools = []string{"lark_messages"}
+	})
+	h.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
+	for _, name := range []string{"lark_messages", "kb_search", "inbox_folders"} {
+		if _, refused := h.inboxModelRefusal(t.Context(), "server", "s1", OriginInbox, name); !refused {
+			t.Errorf("an unknown read profile allowed %s", name)
+		}
 	}
 }
 
@@ -329,13 +412,15 @@ func TestInboxDeliverNotesReattestsSessionSendOrigin(t *testing.T) {
 // real session.send decoration omit the attestation so the node retains a persisted Inbox decision or fails closed.
 func TestInboxAttestationStoreErrorStaysUnknown(t *testing.T) {
 	h := agentHub(t)
+	noDirectionsTimers(h.Service)
 	const session = "inbox-origin-store-error"
 	h.f.setSessions("server", proto.Session{SessionID: session, Assistant: true, Status: proto.StatusWorking, Cwd: "/work"})
 	h.originSet(t.Context(), "server", session, OriginInbox, "lark:real-item:1", "")
+	waitFor(t, "the backfill's read of the to-dos", h.spaceBackfillScanIdle)
 	h.origins.mu.Lock()
 	h.origins.loaded, h.origins.m = false, nil
 	h.origins.mu.Unlock()
-	h.store = func() Store { return originErrorStore{h.st} }
+	h.setStore(func() Store { return originErrorStore{h.st} })
 	params, err := h.SendParams(t.Context(), SendParams{MachineID: "server", SessionID: session,
 		Params: map[string]any{"text": "Continue", "origin": OriginUser, "origin_known": true}})
 	if err != nil {
@@ -462,5 +547,50 @@ func TestInboxOwnerConfirmedTodoRuns(t *testing.T) {
 	}
 	if todo, ok := h.todoNow(last.Link.ID); !ok || todo.Title != "Send Ana the numbers" {
 		t.Fatalf("confirmTodo todo=%+v present=%v", todo, ok)
+	}
+}
+
+// Even when Antigravity auto-allows Persona MCP calls at the ACP permission layer, every call from an attested
+// origin:inbox agy session still passes through server-side inbox_policy.go: read-only + inbox_suggest succeed,
+// while outbound writes and delegations remain hard-refused.
+func TestAgyInboxSessionPersonaMCPPolicyEnforcement(t *testing.T) {
+	h, lark, it := handledHub(t)
+	const agySid = "agy-22222222-2222-2222-2222-222222222222"
+	h.inbox.mu.Lock()
+	it.Agent.SessionID = agySid
+	h.inbox.mu.Unlock()
+	ext := &policyExtensions{read: map[string]bool{
+		"lark_messages": true,
+		"message_send":  false,
+		"mail_send":     false,
+	}}
+	h.SetExtensions(ext)
+	h.originSet(t.Context(), "server", agySid, OriginInbox, it.ID, "")
+
+	// Read-only connector/assistant tools + inbox_suggest are allowed for attested origin:inbox agy sessions.
+	if res := h.mcpCallWithOrigin(t.Context(), "server", agySid, "lark_messages", json.RawMessage(`{"chat_id":"c1"}`), true, OriginInbox); res.IsError || toolText(res) != "read lark_messages" {
+		t.Fatalf("agy inbox read-only lark_messages refused: %+v", res)
+	}
+	for _, readTool := range []string{"kb_get", "todo_get", "inbox_suggest", "inbox_draft"} {
+		if _, refused := h.inboxModelRefusal(t.Context(), "server", agySid, OriginInbox, readTool); refused {
+			t.Fatalf("agy inbox refused allowed tool %s", readTool)
+		}
+	}
+	turn := inboxTestProcessingTurn(h, agySid)
+	args := fmt.Sprintf(`{"processing_turn":%q,"kind":"reply","text":"Drafted via agy","recap":"Ready for owner"}`, turn)
+	if res := h.mcpCallWithOrigin(t.Context(), "server", agySid, "inbox_suggest", json.RawMessage(args), true, OriginInbox); res.IsError {
+		t.Fatalf("agy inbox inbox_suggest refused: %+v", res)
+	}
+	if len(lark.got) != 0 {
+		t.Fatalf("inbox_suggest unexpectedly sent outbound reply: %v", lark.got)
+	}
+
+	// Outbound writes and delegations MUST still be hard-refused by inbox_policy.go.
+	for _, denied := range []string{"message_send", "mail_send", "agent_send", "agent_start", "conversation_send", "task_plan", "notify_user"} {
+		res := h.mcpCallWithOrigin(t.Context(), "server", agySid, denied, json.RawMessage(`{}`), true, OriginInbox)
+		requireInboxRefusal(t, res, denied)
+	}
+	if len(ext.calls) != 1 || ext.calls[0] != "lark_messages" {
+		t.Fatalf("unexpected extension calls executed: %v", ext.calls)
 	}
 }

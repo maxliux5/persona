@@ -2,8 +2,8 @@
 """What main's per-file ratchets will say about the files a change touches once it merges (#7977).
 
 scripts/ci/guards.sh fails when a Go test file has more fixed time.Sleep calls than scripts/ci/sleep_baseline.json
-allows (sleep_ratchet.py), or a web/src file more hard-coded px font sizes than scripts/ci/web_font_baseline.json
-allows (web_font_ratchet.py). Those scan the whole tree: seconds, and a failure in any file. This reads only the files
+allows (sleep_ratchet.py), a web/src file more hard-coded px font sizes than scripts/ci/web_font_baseline.json
+allows (web_font_ratchet.py), or more everyday-copy violations than scripts/ci/everyday_copy_baseline.json allows. Those scan the whole tree: seconds, and a failure in any file. This reads only the files
 the change touches and the baseline entries it edits, from Git objects, as the merge leaves them: the change's version,
 merged three ways (git merge-file) with the base's where the base changed the file too. No checkout is needed. Each
 ratchet's own counting and messages apply, and only what the merge adds is reported. A count ratchet fails only when a
@@ -30,6 +30,8 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sleep_ratchet  # noqa: E402
 import web_font_ratchet  # noqa: E402
+import everyday_copy_ratchet  # noqa: E402
+import wire_types_ratchet  # noqa: E402
 
 GIT_TIMEOUT = 120  # seconds for one git command; a large change lists and reads its files in a few
 LS_TREE_CHUNK = 500  # paths per git ls-tree call, well under any command-line limit
@@ -69,6 +71,11 @@ def _font_covers(path):
             and not web_font_ratchet.is_test(parts[-1]) and "node_modules" not in parts)
 
 
+def _copy_covers(path):
+    """The files everyday_copy_ratchet.scan counts: everyday web sources and locale values, with its explicit allowlist."""
+    return everyday_copy_ratchet.covers(path)
+
+
 RATCHETS = (
     Ratchet("fixed sleeps", sleep_ratchet.BASELINE_REL, _sleep_covers, sleep_ratchet.count_sleeps,
             sleep_ratchet.parse_baseline, sleep_ratchet.count_violations, sleep_ratchet.SleepError,
@@ -77,6 +84,10 @@ RATCHETS = (
     Ratchet("web font sizes", web_font_ratchet.BASELINE_REL, _font_covers, web_font_ratchet.count_sizes,
             web_font_ratchet.parse_baseline, web_font_ratchet.violations, web_font_ratchet.FontError,
             lambda data: data.decode("utf-8", "replace")),
+    Ratchet("everyday web copy", everyday_copy_ratchet.BASELINE_REL, _copy_covers,
+            everyday_copy_ratchet.count_findings, everyday_copy_ratchet.parse_baseline,
+            everyday_copy_ratchet.violations, everyday_copy_ratchet.CopyError,
+            lambda data: data.decode("utf-8", "replace"), raised=everyday_copy_ratchet.raised_against),
 )
 
 
@@ -269,10 +280,34 @@ def ratchet_failures(change, ratchet):
     return failures, notes
 
 
+def global_failures(change):
+    """Failure lines for the wire types baseline: a global count baseline has no files to count here (the counter
+    needs Go), so the merge is held to what it can check from Git alone, that the baseline never rises."""
+    rel = wire_types_ratchet.BASELINE_REL
+    base_text = change.repo.blobs(change.base, [rel]).get(rel)
+    if base_text is None or rel not in change.touched:
+        return [], []
+    merged = change.as_merged([rel])[rel]
+    if merged is CONFLICT:
+        return [], ["{0}: conflicts with the base; wire types not checked".format(rel)]
+    if merged is None:
+        return ["{0}: the merge removes the wire types baseline".format(rel)], []
+    try:
+        previous = wire_types_ratchet.parse_baseline(base_text.decode("utf-8"), change.base[:12] + ":" + rel)
+        candidate = wire_types_ratchet.parse_baseline(merged.decode("utf-8"), "the merge's " + rel)
+    except wire_types_ratchet.WireTypesError as error:
+        raise CheckError(str(error))
+    return (wire_types_ratchet.raised_against(candidate[0], previous[0], change.base[:12], candidate[2], previous[2])
+            + wire_types_ratchet.exceptions_grow(candidate[0], candidate[1], previous[0], previous[1], change.base[:12])), []
+
+
 def check(root, base, head):
     """(failure lines, notes, number of files checked) for merging head onto base."""
     change = Change(Repository(root), base, head)
     failures, notes, checked = [], [], set()
+    found, skipped = global_failures(change)
+    failures.extend(found)
+    notes.extend(skipped)
     for ratchet in RATCHETS:
         found, skipped = ratchet_failures(change, ratchet)
         failures.extend(found)
@@ -297,8 +332,8 @@ def main(argv=None):
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1
-    print("changed ratchets: {0} changed file(s) under the fixed-sleep and web font ratchets; the merge adds no "
-          "failure".format(checked))
+    print("changed ratchets: {0} changed file(s) under the fixed-sleep, web font and everyday-copy ratchets; the "
+          "merge adds no failure".format(checked))
     return 0
 
 

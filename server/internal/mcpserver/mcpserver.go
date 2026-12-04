@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 
@@ -61,26 +62,33 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	enc := json.NewEncoder(out)
+	type inflightCall struct {
+		cancel context.CancelFunc
+	}
 	var (
-		mu       sync.Mutex // enc, inflight
-		inflight = map[string]context.CancelFunc{}
-		wg       sync.WaitGroup
-		werr     error
-		watching bool
+		mu        sync.Mutex // enc, inflight, werr, watching
+		inflight  = map[string][]*inflightCall{}
+		wg        sync.WaitGroup
+		werr      error
+		watching  bool
+		onCleanup = afterInflightCleanup
 	)
-	writeNotification := func(n notification) {
-		mu.Lock()
-		defer mu.Unlock()
-		if err := enc.Encode(n); err != nil && werr == nil {
-			werr = err
+	writeNotificationFor := func(nctx context.Context) func(notification) {
+		return func(n notification) {
+			mu.Lock()
+			defer mu.Unlock()
+			if nctx.Err() != nil {
+				return
+			}
+			if err := enc.Encode(n); err != nil && werr == nil {
+				werr = err
+			}
 		}
 	}
-	ctx = context.WithValue(ctx, workCatalogKey{}, &workCatalog{notify: func() {
-		writeNotification(notification{JSONRPC: "2.0", Method: "notifications/tools/list_changed", Params: map[string]any{}})
-	}})
 	for sc.Scan() {
 		var req request
-		if err := json.Unmarshal(sc.Bytes(), &req); err != nil || req.Method == "" {
+		if err := json.Unmarshal(sc.Bytes(), &req); err != nil || req.JSONRPC != "2.0" || req.Method == "" ||
+			(len(req.ID) > 0 && !validRequestID(req.ID)) {
 			if id, rerr := rejectLine(sc.Bytes()); rerr != nil {
 				mu.Lock()
 				if err := enc.Encode(response{JSONRPC: "2.0", ID: id, Error: rerr}); err != nil && werr == nil {
@@ -95,19 +103,24 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 				var p struct {
 					RequestID json.RawMessage `json:"requestId"`
 				}
-				_ = json.Unmarshal(req.Params, &p)
-				mu.Lock()
-				if cancel := inflight[idKey(p.RequestID)]; cancel != nil {
-					cancel()
+				if json.Unmarshal(req.Params, &p) == nil && validRequestID(p.RequestID) {
+					key := idKey(p.RequestID)
+					mu.Lock()
+					calls := inflight[key]
+					delete(inflight, key)
+					for _, c := range calls {
+						c.cancel()
+					}
+					mu.Unlock()
 				}
-				mu.Unlock()
 			}
 			continue
 		}
 		rctx, cancel := context.WithCancel(ctx)
 		key := idKey(req.ID)
+		call := &inflightCall{cancel: cancel}
 		mu.Lock()
-		inflight[key] = cancel
+		inflight[key] = append(inflight[key], call)
 		mu.Unlock()
 		wg.Add(1)
 		go func() {
@@ -116,16 +129,30 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 			if token != nil {
 				rctx = withMCPWait(rctx)
 			}
-			stopProgress := keepAlive(rctx, token, writeNotification)
+			stopProgress := keepAlive(rctx, token, writeNotificationFor(rctx))
 			var listed *toolSnapshot
 			rctx = context.WithValue(rctx, toolsListedKey{}, func(snapshot toolSnapshot) { listed = &snapshot })
 			res, rerr := handle(rctx, version, req)
 			stopProgress() // no progress line after the answer
+			if onCleanup != nil {
+				defer onCleanup(key)
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			cancelled := rctx.Err() != nil
-			if inflight[key] != nil {
-				delete(inflight, key)
+			if list := inflight[key]; len(list) > 0 {
+				kept := list[:0]
+				for _, c := range list {
+					if c != call {
+						kept = append(kept, c)
+					}
+				}
+				if len(kept) == 0 {
+					delete(inflight, key)
+				} else {
+					clear(list[len(kept):])
+					inflight[key] = kept
+				}
 			}
 			cancel()
 			if cancelled { // the client gave up on it: no answer (MCP: a cancelled request is not responded to)
@@ -141,7 +168,7 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 				wg.Add(1)
 				go func(snapshot toolSnapshot) {
 					defer wg.Done()
-					watchTools(ctx, snapshot, writeNotification)
+					watchTools(ctx, snapshot, writeNotificationFor(ctx))
 				}(*listed)
 			}
 		}()
@@ -176,13 +203,32 @@ func rejectLine(line []byte) (json.RawMessage, *rpcError) {
 		return nil, nil
 	}
 	// Echo the id only when it is one JSON-RPC allows (a string or a number); otherwise it cannot be trusted.
-	var v any
-	_ = json.Unmarshal(id, &v)
-	switch v.(type) {
-	case string, float64:
+	if validRequestID(id) {
 		return id, invalid
 	}
 	return null, invalid
+}
+
+func validRequestID(id json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(id)
+	if len(trimmed) == 0 {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return false
+	}
+	if dec.Decode(&struct{}{}) != io.EOF {
+		return false
+	}
+	switch v.(type) {
+	case string, json.Number:
+		return true
+	default:
+		return false
+	}
 }
 
 // CallTimeout ends a tool call whose answer never came. The deadlines that answer are the hub's and the manager's:
@@ -277,11 +323,16 @@ func keepAlive(ctx context.Context, token json.RawMessage, send func(notificatio
 	}
 }
 
-// idKey names a JSON-RPC id the same however it was spaced (a number or a string).
+// idKey names a JSON-RPC id the same however it was spaced (a number or a string) without losing 64-bit integer precision.
 func idKey(id json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(id)))
+	dec.UseNumber()
 	var v any
-	if json.Unmarshal(id, &v) != nil {
+	if dec.Decode(&v) != nil {
 		return string(id)
+	}
+	if n, ok := v.(json.Number); ok {
+		return string(n)
 	}
 	b, _ := json.Marshal(v)
 	return string(b)
@@ -317,15 +368,19 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if listed, ok := ctx.Value(toolsListedKey{}).(func(toolSnapshot)); ok {
 			listed(snapshot)
 		}
-		tools := snapshot.Tools
-		if catalog, ok := ctx.Value(workCatalogKey{}).(*workCatalog); ok {
-			tools = catalog.list(snapshot)
-		}
-		return map[string]any{"tools": tools}, nil
+		return map[string]any{"tools": snapshot.Tools}, nil
 	case "tools/call":
 		var p struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
+			Meta      struct {
+				ConversationID  string `json:"conversationId"`
+				ConversationID2 string `json:"conversation_id"`
+				CascadeID       string `json:"cascadeId"`
+				CascadeID2      string `json:"cascade_id"`
+				SessionID       string `json:"sessionId"`
+				SessionID2      string `json:"session_id"`
+			} `json:"_meta"`
 		}
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, &rpcError{Code: -32602, Message: err.Error()}
@@ -333,9 +388,10 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if rerr := checkCallParams(&p.Name, &p.Arguments); rerr != nil {
 			return nil, rerr
 		}
-		if p.Name == workSearchName {
-			if catalog, ok := ctx.Value(workCatalogKey{}).(*workCatalog); ok && catalog.active() {
-				return catalog.search(ctx, p.Arguments), nil
+		p.Name = compat.MCPToolIdentity(p.Name)
+		if p.Name == workSearchName && isAssistant() && !isGuest() && toolSet() == "" {
+			if result := searchWorkTools(ctx, p.Arguments); result != nil {
+				return result, nil
 			}
 		}
 		if p.Name == fileTransferTool { // a path on this computer relative to the agent's directory (file_transfer.go)
@@ -356,6 +412,15 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		// (report_to_supervisor and the todo tools need to know whose call it is: node callerTools).
 		call := map[string]any{"kind": "mcp.call", "away_ok": true, "name": p.Name, "args": p.Arguments,
 			"session_id": sessionID(), "assistant": isAssistant(), "guest": isGuest(), "pane": nodeclient.HookPane(os.Getenv)}
+		if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
+			call["codex_thread_id"] = thread
+		}
+		for _, cid := range []string{p.Meta.ConversationID, p.Meta.ConversationID2, p.Meta.CascadeID, p.Meta.CascadeID2, p.Meta.SessionID, p.Meta.SessionID2} {
+			if cid = strings.TrimSpace(cid); cid != "" {
+				call["mcp_conversation_id"] = cid
+				break
+			}
+		}
 		if token := os.Getenv("PERSONA_A2A_TOKEN"); token != "" {
 			call["a2a_token"] = token
 		}
@@ -399,11 +464,12 @@ func checkCallParams(name *string, args *json.RawMessage) *rpcError {
 	return nil
 }
 
-// dialNode and retryEvery are swapped out by tests. dialNode hangs up when its ctx is cancelled, so a cancelled tool
-// call ends on the node too (and with it the hub's call and its card, rpc.Peer.Cancels).
+// dialNode, retryEvery, and afterInflightCleanup are swapped out by tests. dialNode hangs up when its ctx is
+// cancelled, so a cancelled tool call ends on the node too (and with it the hub's call and its card, rpc.Peer.Cancels).
 var (
-	dialNode   = nodeclient.DialInterruptible
-	retryEvery = 500 * time.Millisecond
+	dialNode             = nodeclient.DialInterruptible
+	retryEvery           = 500 * time.Millisecond
+	afterInflightCleanup func(key string)
 )
 
 // callNode is dialNode for a tool call, tried again only while no node listens (nothing was sent): a resident node's
@@ -458,6 +524,9 @@ func listTools(ctx context.Context) (toolSnapshot, error) {
 func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, error) {
 	req := map[string]any{"kind": "mcp.tools", "away_ok": true, "assistant": isAssistant(), "session_id": sessionID(), "guest": isGuest(),
 		"pane": nodeclient.HookPane(os.Getenv), "input": map[string]string{"revision": previous.Revision, "session": previous.Session}}
+	if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
+		req["codex_thread_id"] = thread
+	}
 	if token := os.Getenv("PERSONA_A2A_TOKEN"); token != "" {
 		req["a2a_token"] = token
 	}
@@ -468,13 +537,7 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 	if err != nil {
 		return toolSnapshot{}, fmt.Errorf("Persona node is not reachable: %w", err)
 	}
-	var res struct {
-		Tools     []proto.Tool `json:"tools"`
-		Error     string       `json:"error"`
-		Revision  string       `json:"revision"`
-		Session   string       `json:"session"`
-		Unchanged bool         `json:"unchanged"`
-	}
+	var res assistantwire.MCPLocalToolsReply
 	if err := json.Unmarshal(line, &res); err != nil {
 		return toolSnapshot{}, fmt.Errorf("bad response from Persona node: %w", err)
 	}
@@ -482,7 +545,7 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 		return toolSnapshot{}, fmt.Errorf("Persona node could not list tools: %s", res.Error)
 	}
 	if res.Unchanged {
-		previous.Revision, previous.Session = res.Revision, res.Session
+		previous.Revision, previous.Session = res.Revision, res.Session.String()
 		return previous, nil
 	}
 	tools := []map[string]any{}
@@ -491,7 +554,7 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 		if os.Getenv("PERSONA_MCP_EXCLUDE_A2A") == "1" && assistantwire.IsA2ATool(t.Name) {
 			continue
 		}
-		if t.WorkGuideTool && isAssistant() && !isGuest() && toolSet() == "" {
+		if t.WorkGuideTool && !res.HideWorkSearch && isAssistant() && !isGuest() && toolSet() == "" {
 			if work == nil {
 				work = make(map[string]bool)
 			}
@@ -518,11 +581,18 @@ func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, er
 	if len(work) > 0 {
 		cwd, err := os.Getwd()
 		if err != nil || !assistantskills.WorkGuideReady(cwd) || slices.ContainsFunc(res.Tools, func(t proto.Tool) bool { return t.Name == workSearchName }) {
-			// Keep the full catalog if prepare fell back to full instructions, or an extension owns the search name.
+			// Keep the original list if prepare fell back to full instructions, or an extension owns the search name.
 			work = nil
+		} else {
+			// Reconnects can return the same tools in a different order. Claude caches
+			// the ordered definitions, so advertise a canonical list for the guide.
+			slices.SortStableFunc(tools, func(a, b map[string]any) int {
+				return strings.Compare(a["name"].(string), b["name"].(string))
+			})
+			tools = append(tools, workSearchTool)
 		}
 	}
-	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session}, nil
+	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String()}, nil
 }
 
 // The assistant's processes start this server with PERSONA_ASSISTANT / PERSONA_SESSION_ID (node/assistant.go): it

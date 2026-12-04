@@ -13,10 +13,11 @@ COLD=<n> also times n cold starts of each package with `am start -W`; a start th
 dropped. Every package must be paired already.
 RUNS (10), SWIPE_MS (180) and SETTLE_S (0.9) override the round count, swipe duration and idle delay; ONLY=agents,chat
 limits the scenarios."""
+import argparse
 from functools import partial
-import json, os, re, statistics, sys, time
+import json, os, re, statistics, time
 
-from android_perf_capture import adb_command, frame_counts
+from android_perf_capture import activity_started, adb_command, frame_counts, launch_activity, write_report
 
 RUNS = int(os.environ.get("RUNS", "10"))
 SWIPE_MS = int(os.environ.get("SWIPE_MS", "180"))
@@ -75,8 +76,9 @@ def ordered(packages, i):
 
 
 def cold_start_ms(text):
-    """TotalTime of an `am start -W`, or None when the phone says the start was not cold (the process was still alive, or
-    something else, such as a permission prompt, came to the front instead)."""
+    """TotalTime for a successful cold start. Older shells may omit status or launch state."""
+    if not activity_started(text):
+        return None
     state = re.search(r"LaunchState: (\w+)", text)
     total = re.search(r"TotalTime: (\d+)", text)
     if not total or (state and state.group(1) != "COLD"):
@@ -93,12 +95,25 @@ def scenarios(chat, only):
 
 
 def main():
-    serial, out = sys.argv[1:3]
-    packages = [arg.split("=", 1) for arg in sys.argv[3:]]
+    parser = argparse.ArgumentParser(description="Compare Android builds installed side by side on one device.")
+    parser.add_argument("serial")
+    parser.add_argument("out")
+    parser.add_argument("packages", nargs="+", metavar="label=package")
+    args = parser.parse_args()
+    packages = []
+    labels = set()
+    for spec in args.packages:
+        label, _, package = spec.partition("=")
+        if not label.strip() or not package.strip() or "=" in package:
+            parser.error("each build must be specified as label=package")
+        if label in labels:
+            parser.error("build labels must be unique")
+        labels.add(label)
+        packages.append((label, package))
     only = os.environ["ONLY"].split(",") if os.environ.get("ONLY") else None
     links = scenarios(os.environ.get("CHAT"), only)
 
-    adb = partial(adb_command, serial, timeout=90)
+    adb = partial(adb_command, args.serial, timeout=90)
 
     w, h = map(int, re.findall(r"(\d+)x(\d+)", adb("shell", "wm", "size", capture=True))[-1])
 
@@ -131,8 +146,7 @@ def main():
         for label, values in cold.items():
             if values:
                 result[label + "/cold_start_ms"] = stats(values)
-        with open(out, "w") as f:
-            json.dump(result, f, ensure_ascii=False, indent=1)
+        write_report(args.out, result)
 
     for i in range(COLD):
         for label, package in ordered(packages, i):
@@ -150,7 +164,7 @@ def main():
             for label, package in ordered(packages, i):
                 adb("shell", "am", "force-stop", package)
                 # quoted for the phone's shell, where & would end the command
-                adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", "'%s'" % link, "-p", package)
+                launch_activity(adb, "-a", "android.intent.action.VIEW", "-d", "'%s'" % link, "-p", package)
                 time.sleep(3.5)
                 adb("shell", "dumpsys", "gfxinfo", package, "reset")
                 for _ in range(2):

@@ -2,6 +2,7 @@ package recording
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/kb"
 )
 
 // finalState waits for recording id's state to be want.
@@ -42,7 +42,7 @@ func TestFinalPass(t *testing.T) {
 		t.Fatal("the pass started with a gap left")
 	}
 	path := h.srv.URL + "/api/v1/recordings/" + meetingRec + "/audio?at=2"
-	req, _ := http.NewRequest("PUT", path, strings.NewReader(string(make([]byte, 2*2*kb.AudioRate))))
+	req, _ := http.NewRequest("PUT", path, strings.NewReader(string(make([]byte, 2*2*recordingwire.AudioRate))))
 	resp, err := h.srv.Client().Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("gap upload: %v %v", err, resp)
@@ -60,13 +60,13 @@ func TestFinalPass(t *testing.T) {
 			refs = append(refs, *f.Text)
 		}
 	}
-	if !slices.Equal(refs, []string{"Live one.", "Phone in the gap.", "Live two."}) || audio != 6*kb.AudioRate {
+	if !slices.Equal(refs, []string{"Live one.", "Phone in the gap.", "Live two."}) || audio != 6*recordingwire.AudioRate {
 		t.Fatalf("references %q, %d samples", refs, audio)
 	}
 	if got := h.hubTexts(meetingRec); !slices.Equal(got, []string{"Replay one.", "Replay in the gap.", "Live two."}) {
 		t.Fatalf("the final transcript %q", got)
 	}
-	d, err := h.engine().Get(kb.KindRecording, meetingRec, 0)
+	d, err := h.engine().Get(recordingwire.KindRecording, meetingRec, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestFinalPass(t *testing.T) {
 	if !slices.Equal(texts, []string{"Replay one./hub", "Replay in the gap./hub", "Live two./hub"}) {
 		t.Fatalf("detail.segments %q", texts)
 	}
-	m, _, _ := h.engine().MeetingRead(meetingRec)
+	m, _, _ := writersOf(h.engine()).MeetingRead(meetingRec)
 	if tr := m.Transcription; tr.UsageSeconds < 7 || tr.FinalAt.IsZero() || len(tr.Gaps) != 0 {
 		t.Fatalf("transcription %+v", tr)
 	}
@@ -85,7 +85,7 @@ func TestFinalPass(t *testing.T) {
 	if resp, err := h.srv.Client().Do(put); err != nil || resp.StatusCode != http.StatusConflict {
 		t.Fatalf("audio after the pass: %v %v", err, resp)
 	}
-	audioDir := filepath.Join(h.s.kbDir, kb.KindRecording, meetingRec, "attachments", "audio")
+	audioDir := filepath.Join(h.s.kbDir, recordingwire.KindRecording, meetingRec, "attachments", "audio")
 	if _, err := os.Stat(audioDir); err != nil {
 		t.Fatalf("the audio went before the minutes: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestFinalPassProgress(t *testing.T) {
 		tr := h.transcription(meetingRec)
 		return tr["state"] == "finishing" && tr["final_done"] == 3.0 && tr["end"] == 6.0
 	})
-	if m, _, _ := h.engine().MeetingRead(meetingRec); m.Transcription.FinalDone != 3 {
+	if m, _, _ := writersOf(h.engine()).MeetingRead(meetingRec); m.Transcription.FinalDone != 3 {
 		t.Fatalf("meeting.json %+v", m.Transcription)
 	}
 	close(gate)
@@ -163,7 +163,7 @@ func TestFinalRetryAfter(t *testing.T) {
 		{7, 5, false, 5 * time.Minute, true}, // a failed try after a long outage: its second
 		{0, 0, false, 0, false},
 	} {
-		wait, ok := finalRetryAfter(defaultTimings(), kb.MeetingTranscription{FinalTries: c.tries, FinalUnreachable: c.unreachable}, c.now)
+		wait, ok := finalRetryAfter(defaultTimings(), recordingwire.MeetingTranscription{FinalTries: c.tries, FinalUnreachable: c.unreachable}, c.now)
 		if wait != c.wait || ok != c.ok {
 			t.Errorf("tries %d, unreachable %d, this one unreachable %v: %v %v, want %v %v", c.tries, c.unreachable, c.now, wait, ok, c.wait, c.ok)
 		}
@@ -233,7 +233,7 @@ func TestFinalPassEndsWithTheRecording(t *testing.T) {
 			return false
 		}
 		_, audio, _, _ := jobs[0].snapshot()
-		return audio > kb.AudioRate
+		return audio > recordingwire.AudioRate
 	})
 	h.do("DELETE", "/api/v1/recordings/"+meetingRec, "", nil, http.StatusOK)
 	waitFor(t, "the replay job closed", func() bool { return h.tr.jobsOf(extwire.TranscriptionReplay)[0].over() })
@@ -274,7 +274,7 @@ func TestFinalPassWaitsForTheLastLines(t *testing.T) {
 	st := h.s.hubTr.passes[meetingRec]
 	running := st != nil && st.running
 	h.s.hubTr.mu.Unlock()
-	m, _, _ := h.engine().MeetingRead(meetingRec)
+	m, _, _ := writersOf(h.engine()).MeetingRead(meetingRec)
 	if running || !m.Transcription.FinalFrom.IsZero() {
 		t.Fatal("the pass started before the last lines")
 	}
@@ -288,7 +288,7 @@ func TestFinalPassWaitsForTheLastLines(t *testing.T) {
 	h.finalState(meetingRec, "final")
 }
 
-// The final pass marks Persona's echo among its sentences by the timeline's spans and their answers (kb/echo.go),
+// The final pass marks Persona's echo among its sentences by the timeline's spans and their answers (writers/echo.go),
 // never drops it: the final transcript and detail.segments keep it marked, transcript.md marks it, and chars leaves it
 // out.
 func TestFinalPassMarksEcho(t *testing.T) {
@@ -306,7 +306,7 @@ func TestFinalPassMarksEcho(t *testing.T) {
 	if got, echo := h.hubTexts(meetingRec), h.hubEcho(meetingRec); len(got) != 3 || !slices.Equal(echo, []bool{false, true, false}) {
 		t.Fatalf("the final transcript %q, echo %v", got, echo)
 	}
-	d, err := h.engine().Get(kb.KindRecording, meetingRec, 0)
+	d, err := h.engine().Get(recordingwire.KindRecording, meetingRec, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,12 +319,91 @@ func TestFinalPassMarksEcho(t *testing.T) {
 	if !slices.Equal(marked, []string{"Bo owns the regression test."}) {
 		t.Fatalf("detail.segments %+v", d.Segments)
 	}
-	md, err := os.ReadFile(filepath.Join(h.s.kbDir, kb.KindRecording, meetingRec, "transcript.md"))
+	md, err := os.ReadFile(filepath.Join(h.s.kbDir, recordingwire.KindRecording, meetingRec, "transcript.md"))
 	if err != nil || !strings.Contains(string(md), "[Persona 回声] Bo owns the regression test.") {
 		t.Fatalf("transcript.md %s %v", md, err)
 	}
 	r, ok := h.engine().Store.Recording(meetingRec)
 	if want := len("Replay one.") + len("Wait, who owns the docs?") + len("Phone in the gap."); !ok || r.Chars != want {
 		t.Fatalf("chars %d, want %d (Persona's echo left out)", r.Chars, want)
+	}
+}
+
+// A hole larger than replayAhead must not deadlock the final pass waiting for acks over skipped silence:
+// only actual unacknowledged audio counts toward replayAhead.
+func TestFinalPassReplaySkipsHoleLargerThanReplayAhead(t *testing.T) {
+	h := newHubFixture(t)
+	h.tr.set(func(f *fakeTranscriber) {
+		f.live = jobScript{lines: []fakeLine{{0.2, 0.8, "Live one."}}}
+		f.replay = jobScript{windows: []fakeWindow{
+			{0, 1, false, []fakeLine{{0.2, 0.8, "Before hole."}}},
+			{10, 11, false, []fakeLine{{10.2, 10.8, "After hole."}}},
+		}}
+	})
+	h.hubUpload(meetingRec, 1, nil)
+	p, _ := h.open(meetingRec, 0, nil)
+	p.audio(1)
+	p.send(map[string]any{"type": "seek", "at": 10.0})
+	p.audio(1)
+	p.send(map[string]any{"type": "end", "at": 11.0})
+	p.waitClosed()
+	h.hubUpload(meetingRec, 2, map[string]any{"complete": true, "duration": 11.0, "ended_at": time.Now().UTC().Format(time.RFC3339)})
+	recTimings(h.s, map[string]time.Duration{
+		"finalGapWait": 0,
+		"replayAhead":  time.Second,
+		"jobDoneWait":  300 * time.Millisecond,
+	}, map[string][]time.Duration{
+		"finalRetries":            {},
+		"finalUnreachableRetries": {},
+	})
+	h.s.finalRound(context.Background())
+	waitFor(t, "final", func() bool { return h.transcription(meetingRec)["state"] == "final" })
+	jobs := h.tr.jobsOf(extwire.TranscriptionReplay)
+	if len(jobs) != 1 {
+		t.Fatalf("replay jobs = %d, want 1", len(jobs))
+	}
+	_, audio, seeks, ended := jobs[0].snapshot()
+	if audio != 2*recordingwire.AudioRate || !slices.Equal(seeks, []float64{10.0}) || !ended {
+		t.Fatalf("replay after large hole: audio=%d seeks=%v ended=%v, want audio=%d seeks=[10] ended=true",
+			audio, seeks, ended, 2*recordingwire.AudioRate)
+	}
+	if got := h.hubTexts(meetingRec); !slices.Equal(got, []string{"Before hole.", "After hole."}) {
+		t.Fatalf("final transcript = %q, want [Before hole. After hole.]", got)
+	}
+}
+
+// Seeking a live job over a gap larger than liveAhead must not count the skipped gap as unacknowledged audio
+// and falsely mark subsequent frames behind, while real unacked audio past liveAhead must still trip behind.
+func TestLiveJobSeekOverLargeGapDoesNotMarkBehind(t *testing.T) {
+	h := newHubFixture(t)
+	recTimings(h.s, map[string]time.Duration{"liveAhead": time.Second}, nil)
+	r := &hubRun{s: h.s.Recordings, id: meetingRec}
+	j := &liveJob{
+		run:    r,
+		q:      make(chan jobOut, jobQueue),
+		startS: 0,
+		sentS:  recordingwire.AudioRate,
+		ackedS: recordingwire.AudioRate,
+		ready:  true,
+	}
+	frame := make([]byte, recordingwire.AudioRate/10*2) // 100 ms
+	from := int64(5 * recordingwire.AudioRate)          // 4 s gap > 1 s liveAhead
+	j.feedLocked(from, frame)
+	j.feedLocked(from+int64(len(frame)/2), frame)
+	if j.behind {
+		t.Fatal("live job was falsely marked behind after seeking over a gap larger than liveAhead")
+	}
+	if got, want := j.sentS, from+int64(len(frame)); got != want {
+		t.Fatalf("sentS = %d, want %d (second post-seek frame was dropped)", got, want)
+	}
+	if got := len(j.q); got != 3 {
+		t.Fatalf("queued frames = %d, want 3 (1 seek + 2 audio)", got)
+	}
+	// Feeding real unacknowledged audio past liveAhead (1 s) must still trip behind.
+	full := make([]byte, recordingwire.AudioRate*2) // 1 s of real audio
+	j.feedLocked(j.sentS, full)                     // total actual unacked audio now 1.2 s > 1 s
+	j.feedLocked(j.sentS, frame)                    // must now observe > liveAhead and trip behind
+	if !j.behind {
+		t.Fatal("live job failed to trip behind after actual unacknowledged audio exceeded liveAhead")
 	}
 }

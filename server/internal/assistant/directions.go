@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -70,8 +72,10 @@ type direction struct {
 	NotesLastAt *time.Time `json:"notes_last_at,omitempty"`
 	// NotesInEffect: the notes block the conversation was last given (notesInEffect, #11392): set by a send that found
 	// it idle (its leader's block, or "" once it is no leader) and, before any did, by the first notes save while it
-	// leads (the block of the notes before that save); nil while unknown.
+	// leads (the block of the notes before that save); nil while unknown. RoleInEffect is the role policy sent with it.
+	// A direction ended or made again keeps both until an idle send, so a working process never gets a new fingerprint.
 	NotesInEffect *string `json:"notes_in_effect,omitempty"`
+	RoleInEffect  string  `json:"role_in_effect,omitempty"`
 }
 
 type leaderTold struct {
@@ -107,17 +111,55 @@ func directionName(d *direction, title, projectName string) string {
 	return title
 }
 
-// projectNames are the knowledge base's project names by slug; false when it could not be read.
-func (s *Service) projectNames(ctx context.Context) (map[string]string, bool) {
+// projectNames are the knowledge base's names of the projects slugs name, by slug (one missing from the knowledge base
+// has none); false when it could not be read. Callers name the few projects they show, the directions' own
+// (directionProjects): each is one meta.json, where listing every project read thousands of them every few seconds
+// (#21958).
+func (s *Service) projectNames(ctx context.Context, slugs ...string) (map[string]string, bool) {
 	e, err := s.kbGet(ctx)
 	if err != nil || e == nil {
 		return nil, false
 	}
-	out := map[string]string{}
-	for _, p := range e.Store.Projects() {
-		out[p.Slug] = p.Name
+	out := make(map[string]string, len(slugs))
+	for _, slug := range slugs {
+		if _, done := out[slug]; done {
+			continue
+		}
+		if p, ok := kbProjectBySlug(e, slug); ok {
+			out[slug] = p.Name
+		}
 	}
 	return out, true
+}
+
+// kbProjectBySlug is the knowledge base's project slug, read from its own meta.json (not found among every project's).
+func kbProjectBySlug(e *kb.Engine, slug string) (*kb.Project, bool) {
+	if slug == "" {
+		return nil, false
+	}
+	p, ok := e.Store.Project(slug)
+	if !ok || p.Slug != slug {
+		return nil, false
+	}
+	return p, true
+}
+
+// directionProjects are the projects the directions are filed under, then more: the slugs projectNames is asked for
+// to name every direction.
+func (s *Service) directionProjects(ctx context.Context, more ...string) []string {
+	b := &s.directions
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := slices.Clone(more)
+	if !s.directionsLocked(ctx) {
+		return out
+	}
+	for _, d := range b.m {
+		if d.Project != "" {
+			out = append(out, d.Project)
+		}
+	}
+	return out
 }
 
 // nameOf is direction d's name with the project names pn (ok false: unreadable; then a project's name last told
@@ -130,12 +172,13 @@ func nameOf(d *direction, title string, pn map[string]string, ok bool) string {
 }
 
 type directionBook struct {
-	mu     sync.Mutex
-	loaded bool
-	m      map[string]*direction // by leader conversation id
-	armed  bool                  // a compare is scheduled
-	after  func(d time.Duration, f func())
-	now    func() time.Time // tests: the clock notes are saved and the owner's messages are aged by (nil: time.Now)
+	mu         sync.Mutex
+	loaded     bool
+	m          map[string]*direction // by leader conversation id
+	todoLabels map[string]string     // last labels observed by directionsSync, including fallbacks
+	armed      bool                  // a compare is scheduled
+	after      func(d time.Duration, f func())
+	now        func() time.Time // tests: the clock notes are saved and the owner's messages are aged by (nil: time.Now)
 	// inflight: by conversation, the moves of its notes block in effect and the owner's messages whose outcomes are
 	// not yet known (direction_notes.go notesSendOutcome); ownerSeen: the owner's latest message ids it gave parameters
 	// for (notesOwnerCarry); namedOn: one more than the newest connection to the hub on which a notice named its
@@ -236,6 +279,112 @@ func (s *Service) directionsSoon() {
 	time.AfterFunc(directionsSettle, f)
 }
 
+// directionMachine is the authoritative computer hosting conversation id: the main conversation's
+// routed machine, the background supervisor's machine, the persisted direction record's machine for a
+// conversation-backed direction, else the computer listing id as an assistant conversation, else cfg.MachineID.
+func (s *Service) directionMachine(ctx context.Context, cfg Settings, id string) string {
+	if id == "" {
+		return cfg.MachineID
+	}
+	if cfg.Main != "" && id == cfg.Main {
+		return cfg.mainRouteMachine()
+	}
+	if cfg.BackgroundSupervisor != "" && id == cfg.BackgroundSupervisor {
+		return cmp.Or(cfg.BackgroundSupervisorMachineID, cfg.MachineID)
+	}
+	if d := s.directionOf(id); d != nil && d.Outside == nil && d.MachineID != "" {
+		return d.MachineID
+	}
+	if m := s.conversationMachine(ctx, id, ""); m != "" {
+		return m
+	}
+	return cfg.MachineID
+}
+
+// activeLeaderMachines returns distinct computers hosting active conversation-backed direction leaders
+// (excluding outside directions and the main conversation).
+func (s *Service) activeLeaderMachines(ctx context.Context, cfg Settings) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, id := range cfg.Leaders {
+		if id == "" || id == cfg.Main {
+			continue
+		}
+		if d := s.directionOf(id); d != nil && d.Outside != nil {
+			continue
+		}
+		m := s.directionMachine(ctx, cfg, id)
+		if m == "" {
+			continue
+		}
+		canon := s.canonical(m)
+		if seen[canon] {
+			continue
+		}
+		seen[canon] = true
+		out = append(out, m)
+	}
+	return out
+}
+
+// assistantMachines returns distinct computers owned by this manager that may host assistant conversations,
+// always starting with cfg.MachineID when configured.
+func (s *Service) assistantMachines(ctx context.Context, cfg Settings) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(m string) {
+		if m == "" {
+			return
+		}
+		canon := s.canonical(m)
+		if seen[canon] {
+			return
+		}
+		seen[canon] = true
+		out = append(out, m)
+	}
+	add(cfg.MachineID)
+	add(cfg.MainMachineID)
+	for _, lm := range s.activeLeaderMachines(ctx, cfg) {
+		add(lm)
+	}
+	if s.devs != nil {
+		for _, m := range s.fleetMachines() {
+			add(m.ID)
+		}
+	} else {
+		for _, d := range s.devices(ctx) {
+			add(d.ID)
+		}
+	}
+	return out
+}
+
+// hasExtraViewMachines reports whether this manager has any computer besides v.MachineID that may hold
+// assistant conversations, avoiding extra allocations on single-computer setups.
+func (s *Service) hasExtraViewMachines(ctx context.Context, v Settings) bool {
+	if v.MainMachineID != "" && !s.sameMachine(v.MainMachineID, v.MachineID) {
+		return true
+	}
+	if len(v.Leaders) > 0 {
+		return true
+	}
+	if s.devs != nil {
+		for _, m := range s.fleetMachines() {
+			if m.ID != "" && !s.sameMachine(m.ID, v.MachineID) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, d := range s.devices(ctx) {
+		if d.ID != "" && !s.sameMachine(d.ID, v.MachineID) {
+			return true
+		}
+	}
+	return false
+}
+
 // directionsSync brings the records up to assistant.leaders and tells the extensions what changed: a leader without a
 // record gets one; one that left the list is ended; one made a leader again is no longer ended. Each leader's title and
 // project are compared with what was last told; a difference is told once and remembered.
@@ -247,19 +396,46 @@ func (s *Service) directionsSync(ctx context.Context) {
 	if !s.todosLoaded() {
 		return // the projects come from the todos: the next publish after they load compares again
 	}
+	if err := s.repairDirectionLeaders(ctx); err != nil {
+		s.logf("reconcile direction leaders: %v", err)
+		return
+	}
 	cfg := s.settings(ctx)
 	titles, ok := s.conversationTitles()
 	if !ok {
 		return
 	}
 	projects := s.leaderProjects()
-	pnames, pok := s.projectNames(ctx)
+	pnames, pok := s.projectNames(ctx, s.directionProjects(ctx, slices.Collect(maps.Values(projects))...)...)
 	now := time.Now().UTC()
 	tell := s.todoEventsOn()
+	var deleted map[string]deletedConversation
+	if len(cfg.Leaders) != 0 {
+		var err error
+		if deleted, err = s.deletedConversationsSnapshot(ctx); err != nil {
+			return
+		}
+	}
+	leaderMachines := make(map[string]string, len(cfg.Leaders))
+	for _, id := range cfg.Leaders {
+		if id == "" || id == cfg.Main {
+			continue
+		}
+		host := s.directionMachine(ctx, cfg, id)
+		// Routing may fall back to the manager. Never record a deleted location as this
+		// direction's host: a later reconciliation would mistake that guess for deletion proof.
+		if len(deleted) != 0 && slices.ContainsFunc(s.physicalAliases(host), func(alias string) bool {
+			row, ok := lookupRuntimeListID(deleted, alias, id)
+			return ok && !row.Hidden
+		}) {
+			continue
+		}
+		leaderMachines[id] = host
+	}
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if !s.directionsLocked(ctx) {
+		b.mu.Unlock()
 		return
 	}
 	changed := false
@@ -272,8 +448,12 @@ func (s *Service) directionsSync(ctx context.Context) {
 		leaders[id] = true
 		d := b.m[id]
 		if d == nil {
-			d = &direction{MachineID: cfg.MachineID, By: directionByAssistant, At: now}
+			d = &direction{MachineID: leaderMachines[id], By: directionByAssistant, At: now}
 			b.m[id], changed = d, true
+		} else if d.Outside == nil && d.MachineID == "" {
+			if m := leaderMachines[id]; m != "" {
+				d.MachineID, changed = m, true
+			}
 		}
 		if d.EndedAt != nil {
 			d.EndedAt, changed = nil, true
@@ -287,12 +467,16 @@ func (s *Service) directionsSync(ctx context.Context) {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
+	labels := make(map[string]string, len(ids))
 	for _, id := range ids {
 		d := b.m[id]
 		if !leaders[id] && d.EndedAt == nil {
 			d.EndedAt, changed = &now, true
 		}
 		curName := nameOf(d, titles[id].title, pnames, pok)
+		if id != "" && id != cfg.Main {
+			labels[id] = curName
+		}
 		curTitle := titles[id].title
 		if d.Outside != nil {
 			curTitle = curName // no conversation title exists; event consumers still get a useful non-empty title
@@ -313,6 +497,12 @@ func (s *Service) directionsSync(ctx context.Context) {
 	}
 	for _, n := range notices {
 		s.todoQueue(todoNotice{assistantwire.EventLeaderChanged, n})
+	}
+	labelsChanged := !maps.Equal(b.todoLabels, labels)
+	b.todoLabels = labels
+	b.mu.Unlock()
+	if labelsChanged {
+		s.todoRevisionChanged()
 	}
 	if changed {
 		go s.publish(context.WithoutCancel(ctx)) // the snapshot carries the records (SessionView.Direction)
@@ -410,6 +600,8 @@ func directionLeaderView(id string, d *direction, title string, pnames map[strin
 		By: d.By, At: d.At, EndedAt: d.EndedAt}
 	if d.Outside != nil {
 		v.External, v.MachineID, v.SessionID = true, d.Outside.MachineID, d.Outside.SessionID
+	} else if d.MachineID != "" {
+		v.MachineID = d.MachineID
 	}
 	return v
 }
@@ -419,29 +611,36 @@ func directionLeaderView(id string, d *direction, title string, pnames map[strin
 // told of (installed after they were made); the events keep it up to date from then on.
 func (s *Service) directionRoutes() {
 	s.handle("GET /api/v1/assistant/leaders", func(w http.ResponseWriter, r *http.Request) {
-		titles, ok := s.conversationTitles()
-		pnames, pok := s.projectNames(r.Context())
-		b := &s.directions
-		b.mu.Lock()
-		ok = ok && s.directionsLocked(r.Context())
-		if !ok {
-			b.mu.Unlock()
-			apierr.Write(w, http.StatusServiceUnavailable, errors.New("the leaders could not be read"))
+		list, err := s.directionList(r.Context())
+		if err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		list := make([]leaderView, 0, len(b.m))
-		for id, d := range b.m {
-			list = append(list, directionLeaderView(id, d, titles[id].title, pnames, pok))
-		}
-		b.mu.Unlock()
-		slices.SortFunc(list, func(a, b leaderView) int {
-			if a.Ended != b.Ended {
-				return cond(a.Ended, 1, -1)
-			}
-			return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID))
-		})
 		raw, _ := json.Marshal(map[string]any{"leaders": list})
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_, _ = w.Write(raw)
 	})
+}
+
+func (s *Service) directionList(ctx context.Context) ([]leaderView, error) {
+	titles, ok := s.conversationTitles()
+	pnames, pok := s.projectNames(ctx, s.directionProjects(ctx)...)
+	b := &s.directions
+	b.mu.Lock()
+	if !ok || !s.directionsLocked(ctx) {
+		b.mu.Unlock()
+		return nil, errors.New("the leaders could not be read")
+	}
+	list := make([]leaderView, 0, len(b.m))
+	for id, d := range b.m {
+		list = append(list, directionLeaderView(id, d, titles[id].title, pnames, pok))
+	}
+	b.mu.Unlock()
+	slices.SortFunc(list, func(a, b leaderView) int {
+		if a.Ended != b.Ended {
+			return cond(a.Ended, 1, -1)
+		}
+		return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.ID, b.ID))
+	})
+	return list, nil
 }

@@ -13,6 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+const codexAssistantClient = "persona"
+
+var errCodexAssistantThreadUnresolved = errors.New("cannot resolve the Codex assistant's raw thread ID")
+
 // start does the handshake and opens the thread: thread/start for a new conversation (Codex picks the id),
 // thread/resume for an existing one.
 func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, startupMode ...string) error {
@@ -20,14 +24,31 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	var init struct {
 		CodexHome string `json:"codexHome"`
 	}
+	clientName := codexAssistantClient
+	if c.p.agent == traexAgent {
+		clientName = "traex-persona"
+	}
 	if err := c.call(ctx, "initialize", map[string]any{
-		"clientInfo":   map[string]any{"name": "persona", "title": "Persona", "version": "1"},
+		"clientInfo":   map[string]any{"name": clientName, "title": "Persona", "version": "1"},
 		"capabilities": map[string]any{"experimentalApi": true, "requestAttestation": false},
 	}, &init); err != nil {
 		return err
 	}
+	home := canonicalCodexHome(init.CodexHome, n.home)
+	if c.resumeSource.home != "" && home != c.resumeSource.home {
+		return errors.New("Codex did not attest the expected home")
+	}
+	if c.p.agent == "codex" && !resume && n.codices != nil &&
+		(home == "" || n.sessionScope != nil && !sameScopePath(home, n.sessionScope.codex)) {
+		return errors.New("Codex did not attest an eligible home")
+	}
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
+	}
+	if c.p.agent == "codex" && c.p.model.Model == "" && (c.p.launcher == "" || c.p.launcher == "codex") {
+		if err := validateCodexConfigModel(firstNonEmpty(init.CodexHome, n.codexHome())); err != nil {
+			return err
+		}
 	}
 	// The extensions' skills are installed for Claude under .claude/skills (assistantLarkEnv); Codex reads the same format.
 	if err := c.call(ctx, "skills/extraRoots/set", map[string]any{"extraRoots": []string{filepath.Join(cwd, ".claude", "skills")}}, nil); err != nil {
@@ -38,7 +59,17 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		mode = startupMode[0]
 	}
 	params := map[string]any{"cwd": cwd}
-	if mode != "" {
+	if c.p.agent == traexAgent {
+		mode = traexPermissionMode(c.p.origin, mode)
+		if mode != proto.ModeBypass {
+			params["approvalsReviewer"] = "user"
+		}
+	}
+	if c.p.origin == originAside || n.assistantOrigin(id) == originAside {
+		// A side chat (assistant_aside.go) runs commands, read-only: git log works, a write or the network fails, and no
+		// command asks the owner (an approval would be a card from a read-only chat).
+		params["approvalPolicy"], params["sandbox"] = codexAsideApproval, "read-only"
+	} else if mode != "" {
 		approval, sandbox := codexPolicy(mode)
 		params["approvalPolicy"], params["sandbox"] = approval, sandbox
 	}
@@ -51,20 +82,39 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err != nil {
 		return err
 	}
-	params["developerInstructions"] = prompts.RenderCodexInstructions(codexMemoryPrompt(c.memDir),
-		joinInstructionRemainderAndPolicy(remainder, c.p.model.SupervisionInstructions))
+	memoryPrompt := ""
+	if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox {
+		memoryPrompt = codexMemoryPrompt(c.memDir)
+	}
+	if dev := prompts.RenderCodexInstructions(memoryPrompt,
+		joinInstructionRemainderAndPolicy(remainder, c.p.model.SupervisionInstructions)); dev != "" {
+		params["developerInstructions"] = dev
+	}
 	var res struct {
-		Model       string          `json:"model"`
-		ServiceTier json.RawMessage `json:"serviceTier"`
-		Thread      struct {
+		Model          string          `json:"model"`
+		ServiceTier    json.RawMessage `json:"serviceTier"`
+		ApprovalPolicy json.RawMessage `json:"approvalPolicy"`
+		Sandbox        struct {
+			Type string `json:"type"`
+		} `json:"sandbox"`
+		Thread struct {
 			ID   string `json:"id"`
 			Path string `json:"path"`
 		} `json:"thread"`
 	}
 	method := "thread/start"
+	rawID := id
 	if resume {
 		method = "thread/resume"
-		params["threadId"] = id
+		if c.resumeSource.thread != "" {
+			if err := n.checkAssistantDir(c.p.cwd, n.assistantManagerID.Load()); err != nil {
+				return err
+			}
+			rawID = c.resumeSource.thread
+		} else if c.p.agent == "codex" && strings.HasPrefix(id, "c0de-") {
+			return errCodexAssistantThreadUnresolved
+		}
+		params["threadId"] = rawID
 		params["excludeTurns"] = true
 	}
 	if err := c.call(ctx, method, params, &res); err != nil {
@@ -73,6 +123,34 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if res.Thread.ID == "" {
 		return errors.New("no thread id")
 	}
+	sessionID := res.Thread.ID
+	if c.p.agent == "codex" && !resume && n.codices != nil {
+		sessionID = n.registerCodexAssistant(home, res.Thread.ID, res.Thread.Path)
+		if sessionID == "" {
+			return errCodexAssistantThreadUnresolved
+		}
+	} else if rawID != id {
+		sessionID = id
+	}
+	if resume && res.Thread.ID != rawID {
+		if c.p.agent == traexAgent {
+			return errors.New("TRAE CLI returned a different thread on resume")
+		}
+		if st, ok := n.state.get(id); ok && st.SegmentOperation != "" && st.AwaitingFirstMessage {
+			return missingSegmentGeneration(ctx)
+		}
+		if c.resumeSource.home != "" {
+			return errors.New("Codex returned a different thread on resume")
+		}
+	}
+	if c.p.agent == traexAgent {
+		wantApproval, _ := codexPolicy(mode)
+		wantSandbox := codexSandboxPolicy(mode, "")["type"]
+		var approval string
+		if err := json.Unmarshal(res.ApprovalPolicy, &approval); err != nil || approval != wantApproval || res.Sandbox.Type != wantSandbox {
+			return errors.New("TRAE CLI did not attest the requested approval and sandbox policy")
+		}
+	}
 	c.mu.Lock()
 	c.threadID = res.Thread.ID
 	c.speedModel = res.Model
@@ -80,19 +158,21 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	c.mu.Unlock()
 	n.mu.Lock()
 	c.p.mu.Lock()
-	c.p.id = res.Thread.ID
+	c.p.id = sessionID
 	c.p.mu.Unlock()
 	if res.Thread.Path != "" {
-		n.paths[res.Thread.ID] = res.Thread.Path // Codex said so (CODEX_HOME may not be ~/.codex)
+		n.paths[sessionID] = res.Thread.Path // Codex said so (CODEX_HOME may not be ~/.codex)
 		if n.pathsAt == nil {
 			n.pathsAt = map[string]time.Time{}
 		}
-		n.pathsAt[res.Thread.ID] = time.Now()
+		n.pathsAt[sessionID] = time.Now()
 	}
 	n.mu.Unlock()
-	c.loadSpeedModels(ctx)
+	if c.p.agent == "codex" {
+		c.loadSpeedModels(ctx)
+	}
 	if c.nameGates != nil { // larkCheck records what it confirmed under this id (p.id): the addresses stand for it from now on
-		c.nameGates(res.Thread.ID)
+		c.nameGates(sessionID)
 	}
 	return nil
 }
@@ -127,6 +207,16 @@ func codexPolicy(mode string) (approval, sandbox string) {
 		return "never", "danger-full-access"
 	}
 	return "untrusted", "workspace-write"
+}
+
+// codexAsideApproval is a side chat's approval policy: never ask, so a command the read-only sandbox refuses fails
+// back to the model instead of raising a card.
+const codexAsideApproval = "never"
+
+// codexAsideSandboxPolicy is a side chat's turn sandbox: the files read-only (the memory directory included), no
+// network. Commands still run, so the owner's read-only shell use (git log, a script that prints) works.
+func codexAsideSandboxPolicy() map[string]any {
+	return map[string]any{"type": "readOnly", "networkAccess": false}
 }
 
 // codexSandboxPolicy is the turn's sandbox. The network is open in workspace-write where every command is asked
@@ -175,6 +265,9 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if turn != "" {
 		err := c.call(ctx, "turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": turn}, nil)
 		if err == nil {
+			if c.p != nil {
+				c.p.printed()
+			}
 			return nil
 		}
 		n.logger.Printf("assistant codex %s: steer: %v; starting a turn instead", short(thread), err) // the turn just ended
@@ -187,7 +280,16 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	}
 	c.p.mu.Unlock()
 	params := map[string]any{"threadId": thread, "input": input}
-	if mode != "" {
+	if c.p.agent == traexAgent {
+		mode = traexPermissionMode(c.p.origin, mode)
+		if mode != proto.ModeBypass {
+			params["approvalsReviewer"] = "user"
+		}
+		params["capabilities"] = map[string]any{"mcpServers": c.traexMCPNames(), "skills": nil}
+	}
+	if c.p.origin == originAside || n.assistantOrigin(c.p.id) == originAside {
+		params["approvalPolicy"], params["sandboxPolicy"] = codexAsideApproval, codexAsideSandboxPolicy()
+	} else if mode != "" {
 		approval, _ := codexPolicy(mode)
 		params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(mode, c.memDir)
 	}
@@ -206,9 +308,12 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if err := c.call(ctx, "turn/start", params, &res); err != nil {
 		return err
 	}
+	if c.p != nil {
+		c.p.printed()
+	}
 	n.ttft.arm(c.p.id, sentAt, res.Turn.ID)
 	c.mu.Lock()
-	if res.Turn.ID != "" {
+	if res.Turn.ID != "" && c.endedTurnID != res.Turn.ID {
 		c.turnID = res.Turn.ID
 	}
 	c.mu.Unlock()
@@ -227,8 +332,26 @@ func (c *codexConn) interrupt(ctx context.Context) error {
 			return err
 		}
 	}
+	return c.cleanBackgroundTerminals(ctx)
+}
+
+// cleanBackgroundTerminals asks Codex to stop PTY-hosted background terminals before the thread stops or restarts.
+func (c *codexConn) cleanBackgroundTerminals(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c.mu.Lock()
+	thread := c.threadID
+	c.mu.Unlock()
+	if thread == "" {
+		return nil
+	}
 	if err := c.call(ctx, "thread/backgroundTerminals/clean", map[string]any{"threadId": thread}, nil); err != nil {
 		c.p.ownerOr(c.n).logger.Printf("assistant codex %s: clean background terminals: %v", short(thread), err)
+		c.p.invalidateUpdateTasks()
+		return err
 	}
 	c.p.mu.Lock()
 	c.p.tasks = nil
@@ -258,35 +381,62 @@ func (c *codexConn) compacted() {
 	}
 }
 
-// syncTasks reads the thread's background terminals (commands the model left running, Codex's background tasks) into
-// the process's task list: while there are some the process is not reaped, and a restart tells the conversation what
-// it lost (recoverAssistantTasks). Unlike Claude's, a finishing one does not start a turn by itself.
-func (c *codexConn) syncTasks() {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// readBackgroundTasks requires the app-server to return an explicit terminal inventory.
+func (c *codexConn) readBackgroundTasks(ctx context.Context) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	c.mu.Lock()
 	thread := c.threadID
 	c.mu.Unlock()
+	if thread == "" {
+		return nil, errors.New("no Codex thread for background inventory")
+	}
 	var res struct {
 		Data *[]struct {
 			Command string `json:"command"`
 		} `json:"data"`
 	}
 	if err := c.call(ctx, "thread/backgroundTerminals/list", map[string]any{"threadId": thread}, &res); err != nil {
-		c.p.invalidateUpdateTasks()
-		return
+		return nil, err
 	}
 	if res.Data == nil {
-		c.p.invalidateUpdateTasks() // an absent or null list is unknown, never proof that a restart kills no work
-		return
+		return nil, errors.New("Codex background inventory is missing")
 	}
-	tasks := []string{}
+	tasks := make([]string, 0, len(*res.Data))
 	for _, t := range *res.Data {
 		tasks = append(tasks, "后台命令："+unwrapShell(t.Command))
+	}
+	return tasks, nil
+}
+
+// syncTasks records the thread's background terminals so they keep it resident and a restart can report lost work.
+func (c *codexConn) syncTasks(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tasks, err := c.readBackgroundTasks(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			c.p.ownerOr(c.n).logger.Printf("assistant codex %s: list background terminals: %v", short(c.p.id), err)
+		}
+		c.p.invalidateUpdateTasks()
+		return
 	}
 	c.p.mu.Lock()
 	c.p.tasks, c.p.tasksObserved = tasks, true
 	c.p.tasksRevision++
 	c.p.mu.Unlock()
 	c.p.ownerOr(c.n).rememberTasks(c.p.id, tasks)
+}
+
+// refreshIdleCodexTasks refreshes a live, idle Codex process's cached background terminals.
+// Codex app-server emits no push notification when a background terminal exits, so callers
+// refresh before letting stale tasks block a restart or segment retirement.
+func (p *assistantProc) refreshIdleCodexTasks(ctx context.Context) {
+	p.mu.Lock()
+	refresh := p.cx != nil && !p.busy && !p.compacting && len(p.tasks) > 0
+	p.mu.Unlock()
+	if refresh && p.alive() {
+		p.cx.syncTasks(ctx)
+	}
 }

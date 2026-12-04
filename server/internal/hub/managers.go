@@ -98,6 +98,20 @@ type managerInfo struct {
 	// (inbox.needs_you). Absent: not known (it is away or being installed, a build from before it reported one, or
 	// its stored items could not be read).
 	InboxNeedsYou *int `json:"inbox_needs_you,omitempty"`
+	// CountsView: it is online and its manager.hello named the counts view (assistantwire.CapabilityCountsView), so
+	// the apps draw its counts from the view it tells (counts_view.go). Absent while it is offline: an app keeps the
+	// view it has (D13 of docs/plans/plan-derived-counts.md).
+	CountsView bool `json:"counts_view,omitempty"`
+	// IntegrationsProjectionV1 is the connected assistant's read-only settings projection.
+	IntegrationsProjectionV1 bool `json:"integrations_projection_v1,omitempty"`
+	// TasksContractsV1 is this manager's active Core Task contract.
+	TasksContractsV1 bool `json:"tasks_contracts_v1,omitempty"`
+	// TasksWriteRoutesV1 is this manager's active Core Task command surface.
+	TasksWriteRoutesV1 bool `json:"tasks_write_routes_v1,omitempty"`
+	// ExtensionInfoAccessScoped signals support for per-Assistant extension trust on the live connection.
+	ExtensionInfoAccessScoped bool `json:"extension_info_access_scoped,omitempty"`
+	// ModuleFeatures lists the connected assistant's "modules" marker and active "module.<id>" flags.
+	ModuleFeatures []string `json:"module_features,omitempty"`
 }
 
 // defaultManager is the manager the entries that belong to none go to (Siri, the shortcuts, the assistant page as
@@ -162,6 +176,12 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.PendingRestart = p.PendingRestart
 			m.NeedsUpdate = !slices.Contains(p.Capabilities, assistantwire.CapabilityConfigOwn)
 			m.InboxNeedsYou = needsYou[b.ID]
+			m.CountsView = slices.Contains(p.Capabilities, assistantwire.CapabilityCountsView)
+			m.IntegrationsProjectionV1 = slices.Contains(p.Capabilities, assistantwire.CapabilityIntegrationsProjection)
+			m.TasksContractsV1 = p.offersTaskContracts()
+			m.TasksWriteRoutesV1 = p.offersTaskWrites()
+			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
+			m.ModuleFeatures = h.managerModuleFeatures(p)
 		}
 		if m.Builtin {
 			// Not hidden while it is used: the default, a computer of its own, or something in its inbox that needs
@@ -492,6 +512,7 @@ func managerName(s string) (string, error) {
 // managerRoutes are the roster's endpoints for the apps (docs/protocol/protocol.md "Managers"). Reading is open to every
 // signed-in device; changing it needs a full device (allowed()).
 func (h *Hub) managerRoutes(api *http.ServeMux) {
+	api.HandleFunc("POST /api/v1/managers/{id}/restart", h.restartManager)
 	api.HandleFunc("GET /api/v1/managers", func(w http.ResponseWriter, r *http.Request) {
 		list, err := h.managerList(r.Context())
 		if err != nil {

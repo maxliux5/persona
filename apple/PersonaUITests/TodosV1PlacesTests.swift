@@ -24,6 +24,12 @@ final class TodosV1PlacesTests: XCTestCase {
     }
 
     /// The app on To-dos: on an iPhone in its own layout; on an iPad only in the Sidebar layout (its frames).
+    ///
+    /// With V1, the hub's to-do features are remembered as a phone that has met this hub before remembers them
+    /// (`-hubTodoFeatures.` 11: `todo_view`, `todo_places` and `todo_asks`, as `MOCK_TODO_VIEW=1` lists them; #19214). The
+    /// page launched onto is made before this run's hello, and decides then, once, whether it is the V1 list: from what
+    /// the last hello listed, which is otherwise whatever the hub of the test before this one said (none, from the default
+    /// mock). A later hello never swaps it, so no wait could. `TodosV1ListTests` sets the same argument.
     @MainActor private func launch(_ hub: String, _ extra: [String] = [], layout: String = "separate", v1: Bool = true) throws {
         let pad = UIDevice.current.userInterfaceIdiom == .pad
         guard !pad || layout == "sidebar" else { throw XCTSkip("iPhone only") }
@@ -31,7 +37,7 @@ final class TodosV1PlacesTests: XCTestCase {
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         app.launchArguments = ["-pairURL", pair, "-tab", "assistant", "-openShellPage", "todos", "-app.navigation", layout]
             + (pad ? ["-app.tab", "assistant", "-openSplitFresh", "YES"] : [])
-            + (v1 ? ["-showTodosV1", "YES"] : []) + extra
+            + (v1 ? ["-showTodosV1", "YES", "-hubTodoFeatures.", "11"] : []) + extra
         app.launchPinned()
     }
 
@@ -47,6 +53,24 @@ final class TodosV1PlacesTests: XCTestCase {
             if !target.exists, fold.exists, fold.value as? String != nil, !element("sidebar-todos-place-today").exists { fold.tap() }
         }
         XCTAssertTrue(target.exists, "no \(row) in the drawer:\n\(app.debugDescription)")
+    }
+
+    /// `method` `path` on the mock hub, waited for (`todosMock`).
+    @MainActor private func call(_ hub: String, _ method: String, _ path: String) throws {
+        _ = try todosMock(try XCTUnwrap(URL(string: hub)), method, path)
+    }
+
+    /// The list's search field, opened (`todosSearchField`).
+    @MainActor private func searchField() -> XCUIElement { todosSearchField(app) }
+
+    /// Back from a pushed page: the system's back button, else the edge swipe.
+    @MainActor private func back() {
+        let system = app.navigationBars.buttons.matching(identifier: "BackButton").allElementsBoundByIndex.first(where: \.isHittable)
+        if let system { system.tap(); return }
+        let window = app.windows.firstMatch
+        window.coordinate(withNormalizedOffset: CGVector(dx: 0.0, dy: 0.5))
+            .press(forDuration: 0.1, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.5)),
+                   withVelocity: .slow, thenHoldForDuration: 0.1)
     }
 
     /// The list's title as a menu: the navigation bar's title button (the system's title menu has no identifier of its
@@ -234,23 +258,69 @@ final class TodosV1PlacesTests: XCTestCase {
         XCTAssertTrue(element("todos.guard").exists, "still Today, with what needs the owner elsewhere")
     }
 
-    /// An hour tapped on Upcoming's calendar opens the list's New To-Do (saved on the device first, as the foot's +),
-    /// due that day at that time, All Day off; never the calendar's own sheet, which waits for the hub.
+    /// A search sets the place aside, and opening a result never changes it (#10465): on Today, "crash" finds Fix login
+    /// crash, which Today does not hold; its page opens, Back is the results with the words, and once the field is
+    /// cleared the list is Today again (its guard line back, no Needs you of its own, its title). Launched in English
+    /// only because the system's search controls (its Cancel) carry no identifier and are found by their words.
+    @MainActor func testOpeningASearchResultKeepsThePlace() throws {
+        try launch(try hub, ["-openTodoPlace", "today", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"])
+        let line = element("todos.guard")
+        XCTAssertTrue(line.waitForExistence(timeout: 60), "Today's guard line:\n\(app.debugDescription)")
+        let title = titleMenu().label
+        let result = element("todos.row.t04")
+        XCTAssertFalse(result.exists, "not one of Today's")
+        let field = searchField()
+        field.tap()
+        field.typeText("crash")
+        XCTAssertTrue(element("todos.searchChats").waitForExistence(timeout: 10), "no results for the words:\n\(app.debugDescription)")
+        XCTAssertTrue(result.exists && !line.exists, "found whatever the place, which is set aside:\n\(app.debugDescription)")
+        result.tap()
+        XCTAssertTrue(element("todo.toggleDone").waitForExistence(timeout: 20), "no to-do page:\n\(app.debugDescription)")
+        back()
+        XCTAssertTrue(result.waitForExistence(timeout: 10), "Back is the results again:\n\(app.debugDescription)")
+        XCTAssertEqual(app.searchFields.firstMatch.value as? String, "crash", "the words are kept")
+        let cancel = app.buttons.matching(NSPredicate(format: "label ==[c] 'cancel' OR label ==[c] 'close'")).allElementsBoundByIndex
+            .first(where: \.isHittable)
+        try XCTUnwrap(cancel, "no way out of the search:\n\(app.debugDescription)").tap()
+        XCTAssertTrue(line.waitForExistence(timeout: 10), "Today again, its guard line back:\n\(app.debugDescription)")
+        XCTAssertTrue(result.waitForNonExistence(timeout: 5) && !element("todos.section.needs_you").exists, "Today's own list")
+        XCTAssertEqual(titleMenu().label, title, "the place never changed")
+    }
+
+    /// A finger held on an hour of Upcoming's calendar (#18857, a tap makes nothing) opens the list's New To-Do (saved on
+    /// the device first, as the foot's +), due that day at that time, All Day off; never the calendar's own sheet, which
+    /// waits for the hub.
     @MainActor func testAnHourOnUpcomingsCalendarStartsANewToDoThen() throws {
         try launch(try hub, ["-openTodoPlace", "upcoming", "-todos.v1.upcomingCalendar", "YES", "-todos.calendar.mode", "day"])
+        // the V1 page's (its foot's +): until the hub's view is read the page before it can show its own calendar, which
+        // has the calendar's own sheet (it does once an earlier test left that page on its calendar)
+        XCTAssertTrue(element("todos.new").waitForExistence(timeout: 60), "no V1 page:\n\(app.debugDescription)")
         XCTAssertTrue(element("todo.calendar.strip").waitForExistence(timeout: 60), "no calendar day:\n\(app.debugDescription)")
-        hourOnTheCalendar().tap() // the mock's dated to-dos are all day: every hour is empty
-        XCTAssertTrue(element("todos.new.title").waitForExistence(timeout: 10), "no New To-Do:\n\(app.debugDescription)")
+        hourOnTheCalendar().press(forDuration: 0.8) // the mock's dated to-dos are all day: every hour is empty
+        XCTAssertTrue(element("todos.new.title").waitForExistence(timeout: 10),
+                      "no New To-Do; trace: \(element("todo.calendar.undated").value as? String ?? "none")\n\(app.debugDescription)")
         XCTAssertTrue(element("todos.new.due").exists, "due on the day tapped")
         XCTAssertEqual(element("todos.new.allDay").value as? String, "0", "at the hour tapped, not all day")
         XCTAssertFalse(element("todo.calendar.newTitle").exists, "not the calendar's own sheet")
     }
 
-    /// An hour on the calendar's day, below its strip and its all-day row: by its column when the column is an element.
+    /// An hour on the calendar's day that is on screen, below its strip and its all-day row: the middle of the first hour
+    /// wholly in sight (each hour is an element, `todo.calendar.hour`), in the day's column. The day opens scrolled to
+    /// its first timed to-do or to now, so which hours are in sight depends on the time of day; the column is the whole
+    /// day tall, and its middle is off screen in the evening (a tap there landed on the bar above the hours).
     @MainActor private func hourOnTheCalendar() -> XCUICoordinate {
-        let hours = element("todo.calendar.axis")
-        return hours.exists ? hours.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-            : app.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.7))
+        let column = element("todo.calendar.axis")
+        guard column.exists else { return app.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.7)) }
+        let day = column.frame
+        // The hours' scroll view, the innermost holding the column: what of the column it shows is what is on screen.
+        let scroll = app.scrollViews.containing(.any, identifier: "todo.calendar.axis").allElementsBoundByIndex
+            .filter { $0.frame.intersects(day) }.min { $0.frame.height < $1.frame.height }
+        let within: XCUIElement = scroll ?? app
+        let shown = within.frame.intersection(day).intersection(app.frame)
+        let hours = app.descendants(matching: .any).matching(identifier: "todo.calendar.hour").allElementsBoundByIndex
+            .map(\.frame).filter { $0.minY >= shown.minY && $0.maxY <= shown.maxY }.map(\.midY).sorted()
+        let y = hours.first ?? shown.midY
+        return app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: shown.midX, dy: y))
     }
 
     /// A project picked in All Projects… that the title menu does not list (the mock's Garden, nothing open in it) is
@@ -277,8 +347,8 @@ final class TodosV1PlacesTests: XCTestCase {
     }
 
     /// The Sidebar layout's frames on an iPad on its side (`ipad11-landscape/closed`): the places in the sidebar with the
-    /// one shown shaded, on Today, on a project and on All To-dos, and a place picked while a to-do is pushed: its root,
-    /// swapped in without a pop.
+    /// one shown shaded, on Today, on a project and on All To-dos, the list searching, and a place picked while a to-do is
+    /// pushed: its root, swapped in without a pop.
     @MainActor private func padFrames(_ hub: String, _ extra: [String], wants: (String) -> Bool, shot: (String) -> Void) throws {
         XCUIDevice.shared.orientation = .landscapeLeft
         let relaunch = { (args: [String]) in try self.relaunch(hub, extra + args, layout: "sidebar") }
@@ -286,6 +356,20 @@ final class TodosV1PlacesTests: XCTestCase {
             try relaunch(["-openTodoPlace", place, "-todos.v1.upcomingCalendar", "NO"])
             _ = element("sidebar-todos-place-today").waitForExistence(timeout: 20)
             shot(frame)
+        }
+        // The list searching (#10465): an open and a closed match (Fix widget refresh crash seen and closed two days
+        // ago, so it is under Done this week at any hour; the mock put back after), whatever the place shown, Today.
+        if wants("~search") {
+            try call(hub, "PUT", "api/v1/todos/t08/seen")
+            try call(hub, "GET", "mock/todo-view?done_hours=t08:50")
+            defer { try? call(hub, "GET", "mock/reset") }
+            try relaunch(["-openTodoPlace", "today", "-todos.v1.upcomingCalendar", "NO"])
+            _ = element("sidebar-todos-place-today").waitForExistence(timeout: 20)
+            let field = searchField()
+            field.tap()
+            field.typeText("crash")
+            _ = element("todos.searchChats").waitForExistence(timeout: 10) // the results for the words
+            shot("~search")
         }
         if wants("~swap") {
             try relaunch(["-openTodoPlace", "project:kyoto"])
@@ -405,7 +489,7 @@ final class TodosV1PlacesTests: XCTestCase {
         }
         if wants("~new-slot") {
             try relaunch(["-openTodoPlace", "upcoming", "-todos.v1.upcomingCalendar", "YES", "-todos.calendar.mode", "day"])
-            if element("todo.calendar.strip").waitForExistence(timeout: 10) { hourOnTheCalendar().tap() }
+            if element("todo.calendar.strip").waitForExistence(timeout: 10) { hourOnTheCalendar().press(forDuration: 0.8) }
             newSheet("~new-slot")
         }
         if wants("~all-projects") {

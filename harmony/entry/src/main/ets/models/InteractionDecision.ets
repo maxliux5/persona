@@ -1,4 +1,119 @@
 import { Decision, DecisionField, Wire } from './Wire';
+import type {
+  DelegatedQuestion,
+  DelegatedQuestionOption,
+  InteractionReansweredPayload,
+  InteractionResolutionInfo
+} from '../core/DelegateDecisions';
+
+export const SECRET_HANDOFF_TOOL: string = 'secret_handoff';
+export const SECRET_RUN_TOOL: string = 'secret_run';
+export const SECRET_HANDOFF_FEATURE: string = 'secret_handoff';
+export const SECRET_RUN_ENV_FEATURE: string = 'secret_run_env';
+export const SECRET_HANDOFF_REFUSED_CODE: string = 'secret_handoff_elsewhere';
+export const SECRET_RUN_ENV_REFUSED_CODE: string = 'secret_run_env_elsewhere';
+export const DELEGATED_KEPT_MAX: number = 50;
+
+export function secretResolveFeaturesHeader(
+  kind: string,
+  toolName: string,
+  toolInput: Record<string, Object> | undefined,
+  allow: boolean,
+  fromCard: boolean
+): string | undefined {
+  if (kind !== 'permission' || !allow || !fromCard) return undefined;
+  if (toolName === SECRET_HANDOFF_TOOL) return SECRET_HANDOFF_FEATURE;
+  if (toolName === SECRET_RUN_TOOL && toolInput && Wire.text(toolInput, 'delivery') === 'env') {
+    return SECRET_RUN_ENV_FEATURE;
+  }
+  return undefined;
+}
+
+export function extractOwnerApprovalPhrase(raw: Record<string, Object>): string {
+  const nested = Wire.object(raw, 'interaction');
+  const ix = Object.keys(nested).length > 0 ? nested : raw;
+  if (Wire.text(ix, 'kind') !== 'permission' || !Wire.bool(ix, 'owner_proposal')) return '';
+  if (Wire.text(ix, 'approval_batch_id').trim()) return '';
+  const phrases = ix['owner_approval_phrases'];
+  if (!Array.isArray(phrases)) return '';
+  for (const entry of phrases as Object[]) {
+    if (typeof entry === 'string' && entry.trim().length > 0) return entry;
+  }
+  return '';
+}
+
+export function buildOwnerApprovalReplyBody(
+  interactionId: string,
+  createdAt: string,
+  phrase: string,
+  eventId: string
+): Record<string, Object> {
+  const body = Wire.payload(['text', 'client_msg_id', 'approval_reply_to'], [phrase, eventId, interactionId]);
+  if (createdAt) body['approval_reply_created_at'] = createdAt;
+  return body;
+}
+
+function answersInRecord(value: Object | undefined): Record<string, string> {
+  const rec = Wire.record(value);
+  const out: Record<string, string> = Wire.payload([], []) as Record<string, string>;
+  Object.keys(rec).forEach((key: string) => {
+    const val = rec[key];
+    if (typeof val === 'string') out[key] = val;
+  });
+  return out;
+}
+
+export function parseResolutionInfo(raw: Record<string, Object>): InteractionResolutionInfo {
+  const res = Wire.object(raw, 'resolution');
+  const source = Object.keys(res).length > 0 ? res : raw;
+  return {
+    answered_by: Wire.text(source, 'answered_by'),
+    reason: typeof source['reason'] === 'string' ? (source['reason'] as string) : '',
+    answers: answersInRecord(source['answers'])
+  };
+}
+
+export function parseDelegatedQuestions(raw: Record<string, Object>): DelegatedQuestion[] {
+  const nested = Wire.object(raw, 'interaction');
+  const ix = Object.keys(nested).length > 0 ? nested : raw;
+  const questions: DelegatedQuestion[] = [];
+  for (const row of Wire.rows(ix, 'questions')) {
+    const question = Wire.text(row, 'question');
+    if (!question) continue;
+    const options: DelegatedQuestionOption[] = [];
+    for (const opt of Wire.rows(row, 'options')) {
+      const label = typeof opt['label'] === 'string' ? (opt['label'] as string) : '';
+      if (!label) continue;
+      const desc = typeof opt['description'] === 'string' ? (opt['description'] as string) : '';
+      options.push({ label, description: desc });
+    }
+    questions.push({
+      question,
+      header: Wire.text(row, 'header'),
+      multiSelect: Wire.bool(row, 'multi_select'),
+      options
+    });
+  }
+  return questions;
+}
+
+export function parseInteractionReansweredEvent(frame: Record<string, Object>): InteractionReansweredPayload | undefined {
+  if (Wire.text(frame, 'type') !== 'interaction_reanswered') return undefined;
+  const id = Wire.text(frame, 'id');
+  if (!id) return undefined;
+  const res = Wire.object(frame, 'resolution');
+  return { id, answers: answersInRecord(res['answers']) };
+}
+
+export function reanswerErrorKey(status: number, code: string, userMessage: string = ''): string {
+  if (status === 403) return 'delegate_error_answer_only';
+  if (status === 409) return 'delegate_error_not_delegated';
+  if (status === 400) return 'delegate_error_no_answer';
+  if (status === 502) return userMessage || 'delegate_error_not_sent';
+  if (status === 503 && code === 'assistant_offline') return 'delegate_error_assistant_offline';
+  if (status === 404 && (!code || code === 'http_error')) return 'delegate_error_unsupported';
+  return userMessage || 'delegate_error_failed';
+}
 
 /** A key is the value sent to a screen dialog; label is only what the person sees. */
 export class InteractionChoice {
@@ -8,6 +123,14 @@ export class InteractionChoice {
   kind: string = 'plain';
   checked: boolean = false;
   recommended: boolean = false;
+}
+
+export function interactionPlanTitle(plan: string, fallback: string): string {
+  for (const line of plan.split('\n')) {
+    const title = line.trim().replace(/^[#* ]+|[#* ]+$/g, '');
+    if (title) return title;
+  }
+  return fallback;
 }
 
 /** One field in the deliberately bounded MCP elicitation JSON Schema subset. */
@@ -43,11 +166,163 @@ function rawInteraction(request: Decision): Record<string, Object> {
   return Object.keys(nested).length > 0 ? nested : root;
 }
 
+export function interactionRawData(request: Decision): Record<string, Object> {
+  return rawInteraction(request);
+}
+
+export function interactionToolInput(request: Decision): Record<string, Object> {
+  return Wire.object(rawInteraction(request), 'tool_input');
+}
+
+export function interactionIsSecretHandoff(request: Decision): boolean {
+  return request.kind === 'permission' && interactionToolName(request) === SECRET_HANDOFF_TOOL;
+}
+
+export function interactionIsSecretRun(request: Decision): boolean {
+  return request.kind === 'permission' && interactionToolName(request) === SECRET_RUN_TOOL;
+}
+
+export function interactionRequiresCardInput(request: Decision): boolean {
+  const data = rawInteraction(request);
+  const tool = Wire.text(data, 'tool_name');
+  if (tool === SECRET_HANDOFF_TOOL || tool === SECRET_RUN_TOOL || Wire.bool(data, 'requires_input')) return true;
+  return request.kind === 'permission' && request.fields.some((field: DecisionField) => field.required);
+}
+
+export function interactionAlwaysLabel(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'always_label').trim();
+}
+
+export function interactionOwnerApprovalPhrase(request: Decision): string {
+  return extractOwnerApprovalPhrase(rawInteraction(request));
+}
+
+export function interactionReason(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'reason').trim();
+}
+
+export function interactionRawScreenText(request: Decision): string {
+  return Wire.text(rawInteraction(request), 'screen');
+}
+
+export function interactionScreenSecret(request: Decision): boolean {
+  return Wire.bool(rawInteraction(request), 'secret');
+}
+
+export function interactionHasScreenDialog(request: Decision): boolean {
+  return Object.keys(screenDialog(request)).length > 0;
+}
+
+export function interactionIsDelegated(request: Decision): boolean { return Wire.bool(rawInteraction(request),'delegating'); }
+
+/** A delegated question may still be answered by its owner. Other routed cards stay with the task supervisor until escalation. */
+export function supervisorHoldsCard(kind:string, delegating:boolean):boolean {
+  return delegating && kind !== 'question';
+}
+export function interactionSupervisorHeld(request: Decision): boolean {
+  return supervisorHoldsCard(request.kind,interactionIsDelegated(request));
+}
+
+/** Main's attention tray contains questions and owner proposals that actually await the person. */
+export function directUserRequest(request: Decision): boolean {
+  const data = rawInteraction(request);
+  if (Wire.bool(data,'delegating')) return false;
+  if (request.kind === 'question') return true;
+  return request.kind === 'elicitation' || request.kind === 'permission' && Wire.bool(data, 'owner_proposal');
+}
+
 function rawRecord(request: Decision): Record<string, Object> { return Wire.parse(request.raw); }
+
+/** Permission prompts hold a tool call open. Other pending cards follow in reverse creation order. */
+export function agentPendingCards(requests: Decision[], fallback?: Decision): Decision[] {
+  const visible = (requests.length ? requests : fallback ? [fallback] : [])
+    .filter((r: Decision) => !['resolved', 'closed', 'dismissed', 'expired', 'cancelled', 'ended'].includes(r.status));
+  const dates = new Map<Decision, number>();
+  for (const r of visible) {
+    const outer = rawRecord(r), inner = Wire.object(outer, 'interaction');
+    const time = Wire.text(inner, 'created_at', Wire.text(outer, 'created_at'));
+    const stamp = Date.parse(time), fraction = time.match(/:\d{2}\.\d{3}(\d+)/);
+    dates.set(r, Number.isFinite(stamp) ? stamp + (fraction ? Number('0.' + fraction[1]) : 0) : Number.NEGATIVE_INFINITY);
+  }
+  // Stable sorting after reversal puts the later entry first when dates are absent or identical.
+  return visible.reverse().sort((a: Decision, b: Decision): number => {
+    if ((a.kind === 'permission') !== (b.kind === 'permission')) return a.kind === 'permission' ? -1 : 1;
+    const left = dates.get(a)!, right = dates.get(b)!;
+    return left === right ? 0 : right > left ? 1 : -1;
+  });
+}
 
 /** The exact tool name is protocol data; it does not use the localized card title. */
 export function interactionToolName(request: Decision): string {
   return Wire.text(rawInteraction(request), 'tool_name');
+}
+
+/** Whether the Hub forbids handing this interaction card back to the computer terminal (#16534). */
+export function interactionNoHandBack(request: Decision): boolean {
+  const data = rawInteraction(request);
+  if (Wire.bool(data, 'no_hand_back')) return true;
+  if (Wire.has(data, 'can_hand_back')) return !Wire.bool(data, 'can_hand_back');
+  return false;
+}
+
+/** Whether this interaction card may be handed back ("Handle in Terminal on Computer" / dismiss). */
+export function interactionCanHandBack(request: Decision): boolean {
+  return interactionToolName(request) !== 'ask_user' && !interactionNoHandBack(request);
+}
+
+export function interactionQuestionHeader(request:Decision, key:string):string {
+  const question=Wire.rows(rawInteraction(request),'questions').find((item:Record<string,Object>) => Wire.text(item,'question')===key);
+  return question ? Wire.text(question,'header') : '';
+}
+
+export function interactionCardAgent(request:Decision, session:Record<string,Object>):string {
+  const data=rawInteraction(request), agent=Wire.text(data,'agent'), label=Wire.text(data,'agent_label');
+  if (Wire.text(data,'tool_name')==='ask_user') return 'Persona';
+  if (!agent || agent==='claude') return 'Claude';
+  if (agent==='codex') return 'Codex';
+  if (agent==='paseo' && (!label || label.toLowerCase()==='paseo')) return Wire.text(session,'agent_label') || Wire.text(session,'launcher') || label || agent;
+  return label || agent;
+}
+
+export function interactionPermissionTool(request:Decision):string {
+  const data=rawInteraction(request);
+  return Wire.text(data,'tool_title') || Wire.text(data,'tool_name');
+}
+
+export function interactionPermissionSubject(request:Decision):string {
+  const data=rawInteraction(request), input=Wire.object(data,'tool_input'), summary=Wire.text(data,'summary').trim();
+  if (summary) return summary;
+  const tool=Wire.text(data,'tool_name');
+  if (['secret_run','secret_handoff'].includes(tool)) return '';
+  const hidden=request.fields.filter((field:DecisionField) => field.kind==='secret').map((field:DecisionField) => field.key);
+  const first=tool==='Bash' ? ['command'] : ['Read','Edit','Write','MultiEdit','NotebookEdit'].includes(tool) ? ['file_path','notebook_path'] :
+    tool==='WebFetch' ? ['url'] : tool==='WebSearch' ? ['query'] : [];
+  for (const field of first.concat(['description','command','path','url','query','prompt'])) {
+    const value=hidden.includes(field) ? '' : Wire.text(input,field);
+    if (value.trim()) return value;
+  }
+  return Object.keys(input).filter((key:string) => !hidden.includes(key)).sort().map((key:string) => key+': '+(typeof input[key]==='string' ? String(input[key]) : JSON.stringify(input[key]))).join('\n');
+}
+
+export function interactionSessionAllowance(request:Decision):boolean {
+  const data=rawInteraction(request), agent=Wire.text(data,'agent');
+  if (request.kind!=='permission' || ['secret_run','secret_handoff'].includes(Wire.text(data,'tool_name'))) return false;
+  if (Wire.has(data,'always_honored')) return Wire.bool(data,'always_honored');
+  if (agent && agent!=='claude') return !!Wire.text(data,'always_label').trim();
+  return !!request.session;
+}
+
+// A host-provided scope is literal text. Built-in scopes use the same descriptions as the iPhone.
+export function interactionAllowanceScope(request:Decision):string {
+  const data=rawInteraction(request), label=Wire.text(data,'always_label').trim();
+  if (label) return label;
+  const agent=Wire.text(data,'agent');
+  if (agent && agent!=='claude') return '';
+  const keys=Wire.strings(data,'always_keys'), tool=Wire.text(data,'tool_name');
+  if (keys.length && keys.every((v:string) => v.startsWith('tool:Read(') && v.endsWith('/**)'))) return 'decision_scope_reads';
+  if (keys.length && keys.every((v:string) => v.startsWith('tool:Edit(') && v.endsWith('/**)'))) return 'decision_scope_edits';
+  if (!keys.length || keys.every((v:string) => v==='tool:'+tool)) return tool==='Bash' ? 'decision_scope_commands' : 'decision_scope_tool';
+  return 'decision_scope_custom';
 }
 
 /** Only the assistant's own ask_user question is non-blocking in a Persona conversation. */
@@ -66,8 +341,12 @@ export function firstBlockingDecision(requests: Decision[], selectedKind: string
     !isPersonaAskUserQuestion(request, selectedKind) && !['resolved', 'closed', 'dismissed', 'expired', 'cancelled', 'ended'].includes(request.status));
 }
 
-function recommendedLabel(value: string): boolean {
-  return value.endsWith('(Recommended)') || value.endsWith('（推荐）') || value.endsWith('(推荐)');
+/** Display only. The original label is the answer sent to the asking agent. */
+export function recommendedOptionTitle(value: string): string | undefined {
+  for (const suffix of ['(Recommended)', '（推荐）', '(推荐)']) {
+    if (value.endsWith(suffix)) return value.slice(0, value.length - suffix.length).trim();
+  }
+  return undefined;
 }
 
 function decisionField(key: string, title: string, required: boolean, kind: string, choices: string[] = []): DecisionField {
@@ -177,7 +456,7 @@ function optionFrom(data: Record<string, Object>): InteractionChoice {
   choice.detail = Wire.text(data, 'detail', Wire.text(data, 'description'));
   choice.kind = screenOptionKind(choice.label, Wire.text(data, 'kind'));
   choice.checked = Wire.bool(data, 'checked');
-  choice.recommended = recommendedLabel(choice.label);
+  choice.recommended = recommendedOptionTitle(choice.label) !== undefined;
   return choice;
 }
 
@@ -189,7 +468,7 @@ function fallbackScreenOptions(request: Decision): InteractionChoice[] {
     if (match) {
       const row = new InteractionChoice();
       row.key = match[1]; row.label = match[2].trim(); row.kind = screenOptionKind(row.label, '');
-      row.recommended = recommendedLabel(row.label); rows.push(row);
+      row.recommended = recommendedOptionTitle(row.label) !== undefined; rows.push(row);
     }
   });
   let start = -1;
@@ -341,6 +620,15 @@ export function interactionScreenOptions(request: Decision): InteractionChoice[]
 export function interactionScreenMulti(request: Decision): boolean { return Wire.bool(screenDialog(request), 'multi'); }
 export function interactionScreenSubmitLabel(request: Decision): string { return Wire.text(screenDialog(request), 'submit', 'submit'); }
 export function interactionScreenQuestion(request: Decision): string { return Wire.text(screenDialog(request), 'question', request.prompt); }
+export function interactionSkipReason(request: Decision): string {
+  if (Wire.bool(rawInteraction(request), 'can_cancel')) return '';
+  if (request.kind === 'plan') return 'decision_skip_plan';
+  if (request.kind === 'permission') return 'decision_skip_permission';
+  if (request.kind === 'screen') {
+    return Object.keys(Wire.object(screenDialog(request), 'command_ask')).length ? 'decision_skip_permission' : 'decision_skip_terminal';
+  }
+  return '';
+}
 export function interactionScreenCanCancel(request: Decision): boolean { return request.kind === 'question' && Wire.bool(rawInteraction(request), 'can_cancel'); }
 
 export function interactionSchemaFields(request: Decision): InteractionSchemaField[] { return schemaFields(request); }
@@ -403,14 +691,27 @@ export function interactionElicitationUrl(request: Decision): string {
   return hostname ? raw : '';
 }
 
+export function recordedPlanMode(request:Decision):string {
+  const mode=Wire.text(rawInteraction(request),'plan_then');
+  return ['default','acceptEdits','auto','bypassPermissions'].includes(mode) ? mode : '';
+}
+
+export function interactionIsOpen(request: Decision): boolean {
+  return !!request.id && request.status === 'open' && requestStatus(request) === 'open';
+}
+
 export function interactionCanSubmit(request: Decision, readOnly: boolean = false): boolean {
-  return !readOnly && !!request.id && request.status === 'open' && requestStatus(request) === 'open';
+  return !readOnly && interactionIsOpen(request) && !interactionSupervisorHeld(request);
 }
 
 /** Build the documented proto.Resolution JSON body. Screen labels are resolved to keys before the request is sent. */
 export function interactionResolution(request: Decision, action: string, values: Record<string, Object>, expectedRevision: string = request.revision): Record<string, Object> {
   if (!interactionCanSubmit(request)) throw new Error('not_pending');
   const data = rawInteraction(request);
+  if (action === 'dismiss') {
+    if (!interactionCanHandBack(request)) throw new Error('unsupported');
+    return Wire.payload(['dismiss'], [true]);
+  }
   if (request.kind === 'question') {
     if (action === 'cancel') {
       if (!Wire.bool(data, 'can_cancel')) throw new Error('unsupported');
@@ -430,13 +731,34 @@ export function interactionResolution(request: Decision, action: string, values:
     if (action !== 'approve' && action !== 'deny' && action !== 'reject') throw new Error('unsupported');
     const approved = action === 'approve';
     const body = Wire.payload(['approve'], [approved]);
+    const mode=Wire.text(values,'mode'), recorded=recordedPlanMode(request);
+    if (approved && mode) {
+      if (recorded ? mode!==recorded : !['bypassPermissions','acceptEdits'].includes(mode)) throw new Error('request_updated');
+      body['mode']=mode;
+    }
     if (!approved) body['feedback'] = Wire.text(values, 'feedback');
     return body;
   }
   if (request.kind === 'permission') {
-    if (action !== 'allow' && action !== 'approve' && action !== 'deny') throw new Error('unsupported');
-    const allowed = action === 'allow' || action === 'approve';
+    const tool = Wire.text(data, 'tool_name');
+    if (tool === 'secret_handoff') {
+      const alwaysHandoff = action === 'allow_always';
+      if (alwaysHandoff && !Wire.text(data, 'always_label').trim()) throw new Error('unsupported');
+      if (!alwaysHandoff && action !== 'allow' && action !== 'approve' && action !== 'deny') throw new Error('unsupported');
+      const allowed = alwaysHandoff || action === 'allow' || action === 'approve';
+      if (allowed && Wire.rows(Wire.object(data, 'tool_input'), 'variables').filter((row: Record<string, Object>) => !!Wire.text(row, 'name')).length === 0) {
+        throw new Error('required');
+      }
+      const body = Wire.payload(['allow'], [allowed]);
+      if (alwaysHandoff) body['always'] = true;
+      return body;
+    }
+    const sessionAllowance=action==='allow_session';
+    if (sessionAllowance && !interactionSessionAllowance(request)) throw new Error('unsupported');
+    if (!sessionAllowance && action !== 'allow' && action !== 'approve' && action !== 'deny') throw new Error('unsupported');
+    const allowed = sessionAllowance || action === 'allow' || action === 'approve';
     const body = Wire.payload(['allow'], [allowed]);
+    if (sessionAllowance) body['always']=true;
     if (allowed) {
       const fields = Wire.rows(data, 'fields'), filled = Wire.payload([], []);
       fields.forEach((field: Record<string, Object>) => {
@@ -444,13 +766,25 @@ export function interactionResolution(request: Decision, action: string, values:
         if (hasValue(values, key) && String(value).trim()) filled[key] = String(value);
         else if (!Wire.bool(field, 'optional')) throw new Error('required');
       });
+      if (tool === 'secret_run' && fields.length === 0) throw new Error('required');
       if (fields.length > 0) body['values'] = filled;
+    } else if (tool !== 'secret_run') {
+      const reason = (Wire.text(values, 'message') || Wire.text(values, 'feedback')).trim();
+      if (reason) body['message'] = reason;
     }
     return body;
   }
   if (request.kind === 'screen') {
     const dialog = screenDialog(request), revision = Wire.text(dialog, 'rev');
     if (revision && (request.revision !== revision || expectedRevision !== revision)) throw new Error('request_updated');
+    if (action === 'keys') {
+      const keys = Wire.strings(values, 'keys');
+      if (keys.length === 0) throw new Error('required');
+      const body = Wire.payload(['keys'], [keys]);
+      const rawText = typeof values['text'] === 'string' ? (values['text'] as string) : '';
+      if (rawText.length > 0) body['text'] = rawText;
+      return body;
+    }
     if (action === 'submit') {
       if (!Wire.bool(dialog, 'multi')) throw new Error('unsupported');
       const selected = Wire.strings(values, 'options');

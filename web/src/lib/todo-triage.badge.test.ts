@@ -5,7 +5,8 @@
 import { describe, expect, it } from "vitest";
 import type { Interaction, Session } from "./types";
 import { makeSessionLookup, type Todo } from "./todos";
-import { ownerBadge, ownerNeeds, triage, triageTodos, waitsOnOwner } from "./todo-triage";
+import type { TodoSummary } from "./todo-view-wire";
+import { ownerBadge, ownerNeeds, triage, triageTodos, viewWaitsOnOwner, waitsOnOwner } from "./todo-triage";
 
 const NOW = Date.parse("2026-11-10T12:00:00Z");
 const hoursAgo = (h: number) => new Date(NOW - h * 3600_000).toISOString();
@@ -171,11 +172,11 @@ describe("the badge's rules", () => {
     expect(Object.fromEntries(ownerNeeds([{ ...asking, view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 } }], lookup, NOW))).toEqual({ asking: "agent_asks" });
     expect(Object.fromEntries(ownerNeeds([{ ...asking, view: { phase: "needs_you", section: "needs_you", reason: "verify", rank: 0 } }], lookup, NOW))).toEqual({ asking: "owner_decides" });
     // a view this web does not know falls back to its own triage
-    expect(counted([{ ...asking, view: { phase: "working", section: "a_newer_section", reason: "persona_working", rank: 0 } }])).toEqual(["asking"]);
+    expect(counted([{ ...asking, view: { phase: "working", section: "a_newer_section", reason: "persona_working", rank: 0 } as unknown as TodoSummary }])).toEqual(["asking"]);
   });
 
   it("counts what the hub counts in needs_you once it sends views: one number with the hub and the tray", () => {
-    const v = (section: string, phase = section) => ({ phase, section, reason: section === "needs_you" ? "owner_decides" : "rest", rank: 0 });
+    const v = (section: string, phase = section) => ({ phase, section, reason: section === "needs_you" ? "owner_decides" : "rest", rank: 0 }) as TodoSummary;
     // the owner's own to-do the hub files under To do is not in its needs_you, so not in the badge
     expect(counted([personal("mine", { view: v("todo") })])).toEqual([]);
     // a step an open parent carries is counted with the parent only; a closed parent's step counts by itself
@@ -184,6 +185,22 @@ describe("the badge's rules", () => {
     // an outside decision has its own answer home: never carried
     expect(counted([personal("goal", { view: v("needs_you") }), task("todo_od_1", { part_of: "goal", view: v("needs_you") })]).sort()).toEqual(["goal", "todo_od_1"]);
     expect(counted([task("q", { quiet: true, view: v("needs_you") })])).toEqual([]);
+  });
+
+  it("distinguishes an unseen completion from a supervisor's request for a decision", () => {
+    const finished = task("finished", {
+      done_at: hoursAgo(1),
+      done_by: "review",
+      supervision: { supervisor: "conv", state: "accepted" },
+      view: { phase: "needs_you", section: "needs_you", reason: "finished_unseen", rank: 0 },
+    });
+    const decision = task("decision", {
+      supervision: { supervisor: "conv", state: "needs_user" },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 1 },
+    });
+    expect(viewWaitsOnOwner(finished)).toBeNull();
+    expect(viewWaitsOnOwner(decision)).toBe("owner_decides");
+    expect(ownerNeeds([finished, decision], lookup, NOW)).toEqual(new Map([["decision", "owner_decides"]]));
   });
 
   it("leaves quiet tasks out, while a quiet piece's Agent still carries its goal", () => {

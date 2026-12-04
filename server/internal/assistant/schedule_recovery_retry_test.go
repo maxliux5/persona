@@ -366,7 +366,7 @@ func TestScheduledProviderRecoveryPendingTransientWakeNeverReplays(t *testing.T)
 
 		wakeAt := now.Add(2 * time.Minute)
 		s.putWork(context.Background(), db.SessionWork{MachineID: "server", SessionID: "s1", TurnAt: now, WakeAt: &wakeAt,
-			Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, TurnAt: now, At: now, WakeAt: &wakeAt}})
+			Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, TurnAt: now, At: now, WakeAt: wakeAt}})
 
 		f.items = []proto.Item{{ID: "err-1", Role: "assistant", Kind: proto.KindText, Text: errText}}
 		f.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: proto.StatusDone, State: proto.StateUnread,
@@ -414,7 +414,7 @@ func TestScheduledProviderRecoveryPendingTransientWakeNeverReplays(t *testing.T)
 		s, n, w := newDelayedRetryFixture(t, withDelayedWaitCAS(&memStore{}))
 		wakeAt := time.Now().UTC().Add(time.Minute)
 		s.putWork(context.Background(), db.SessionWork{MachineID: "server", SessionID: "s1", TurnAt: w.Retry.LimitTurn, WakeAt: &wakeAt,
-			Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, TurnAt: w.Retry.LimitTurn, At: w.Retry.LimitTurn, WakeAt: &wakeAt}})
+			Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, TurnAt: w.Retry.LimitTurn, At: w.Retry.LimitTurn, WakeAt: wakeAt}})
 		s.runScheduledLimitRetry(context.Background(), w, true)
 		if got := n.sent(); got != 0 {
 			t.Fatalf("persisted retry dispatched %d times despite pending transient wake", got)
@@ -700,4 +700,47 @@ func TestProviderRecoveryEligibleRejectsUnrecoverableAndUserErrors(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestWaitTurnEndDoesNotHangOnOfflineTransientSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeHub().withMachine()
+		s := New(Options{Hub: f, Store: func() Store { return &memStore{} }, Logf: testLogf(t)})
+		s.work.switches = &TriageSwitches{}
+		s.turnPoll = time.Second
+		if !s.triageSwitches(context.Background()).transientOn() {
+			t.Fatal("expected transientOn() enabled in test")
+		}
+		f.items = []proto.Item{{ID: "prompt-1", Role: "user", Kind: proto.KindText, Text: "Run task"}}
+		f.setSessions("server", proto.Session{
+			SessionID: "s1", MachineID: "server", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		var ended, ran bool
+		done := make(chan struct{})
+		go func() {
+			ended, ran = s.waitTurnEnd(ctx, "server", "s1")
+			close(done)
+		}()
+		synctest.Wait()
+		<-time.After(2 * s.turnPoll)
+		synctest.Wait()
+
+		f.setSessions("server", proto.Session{
+			SessionID: "s1", MachineID: "server", Status: proto.StatusOffline, State: proto.StateIdle,
+			Assistant: true, TurnError: "503 Service Unavailable", TurnErrorKind: proto.TurnErrorTransient,
+		})
+		<-time.After(3 * s.turnPoll)
+		synctest.Wait()
+
+		select {
+		case <-done:
+		default:
+			t.Fatal("waitTurnEnd hung on StatusOffline + TurnErrorTransient session")
+		}
+		if !ended || !ran {
+			t.Fatalf("waitTurnEnd = (%v, %v), want (true, true)", ended, ran)
+		}
+	})
 }

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Component contracts: passive cached scroll tracking, transient visibility, stable selection and accessible input.
+// Component contracts: passive cached scroll tracking, gutter clearance, stable selection and accessible input.
 import { act, Profiler, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -56,10 +56,13 @@ const { NavRail, NAV_RAIL_OBSERVER_MS } = await import("./NavRail");
 
 const tick = (i: number): NavRailTick => ({ id: `seg:${i}`, preview: `question ${i}` });
 // jsdom reports every box as 0: a scroller wide and tall enough for the rail needs real numbers
-const scrollerWith = (width: number, height: number) => {
+const scrollerWith = (width: number, height: number, contentWidth = Math.min(width, 500)) => {
   const el = document.createElement("div");
-  Object.defineProperty(el, "clientWidth", { value: width });
+  Object.defineProperty(el, "clientWidth", { value: width, configurable: true });
   Object.defineProperty(el, "clientHeight", { value: height });
+  const content = el.appendChild(document.createElement("div"));
+  content.dataset.chatContent = "";
+  Object.defineProperty(content, "clientWidth", { value: contentWidth });
   return el;
 };
 // the rail measures on requestAnimationFrame, which jsdom runs as a ~16 ms timer
@@ -86,38 +89,44 @@ afterEach(() => {
 });
 
 describe("NavRail", () => {
-  it("keeps global input ordinals in labels and keyboard announcements for a 50-mark window", async () => {
-    const ticks = Array.from({ length: 50 }, (_, i) => ({ ...tick(i), ordinal: 629 + i }));
+  it("renders a dense viewport of a 678-input history and keeps global ordinals", async () => {
+    const ticks = Array.from({ length: 678 }, (_, i) => ({ ...tick(i), ordinal: i + 1 }));
     act(() => root.render(<NavRail ticks={ticks} total={678} scroller={scrollerWith(1000, 800)} onJump={() => {}} reset="example/global" />));
     await settle();
-    const marks = host.querySelectorAll("button[data-tick]");
-    expect(marks).toHaveLength(50);
-    expect(marks[0].getAttribute("aria-label")).toContain("629");
-    expect(marks[49].getAttribute("aria-label")).toContain("678");
+    const marks = [...host.querySelectorAll<HTMLElement>("button[data-tick]")];
+    expect(marks.length).toBeGreaterThan(28);
+    expect(marks.length).toBeLessThan(120);
+    expect(marks.at(-1)?.getAttribute("aria-label")).toContain("678");
+    expect(marks[0].style.height).toBe(`${M.minTickPitch}px`);
     const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
     act(() => rail.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true })));
-    expect(host.querySelector('[aria-live="polite"]')?.textContent).toContain("629");
+    expect(host.querySelector('[data-tick="0"]')?.getAttribute("aria-label")).toContain("1");
     expect(host.querySelector('[aria-live="polite"]')?.textContent).toContain("678");
   });
 
-  it("separates the hit strip from native and overlay scrollbars and clears narrow content padding on unmount", async () => {
-    const sc = scrollerWith(500, 600);
-    Object.defineProperty(sc, "offsetWidth", { value: 510 });
-    const content = document.createElement("div");
-    content.dataset.chatContent = "";
-    Object.defineProperty(content, "clientWidth", { value: 500 });
-    sc.append(content);
+  it("uses the natural right gutter clear of the scrollbar and removes the rail and its tab stop when the pane shrinks", async () => {
+    const sc = scrollerWith(1200, 600, 880);
+    let width = 1200;
+    Object.defineProperty(sc, "clientWidth", { get: () => width });
+    Object.defineProperty(sc, "offsetWidth", { get: () => width + 10 });
     act(() => root.render(<NavRail ticks={[tick(1), tick(2)]} scroller={sc} onJump={() => {}} reset="example/gutter" />));
     await settle();
-    expect(host.querySelector<HTMLElement>("[data-nav-rail]")!.style.right).toBe(`${10 + M.edgeGap}px`);
-    expect(sc.style.getPropertyValue("--chat-nav-clearance")).toBe(`${M.width + M.edgeGap + M.endInset}px`);
-    act(() => root.render(null));
-    expect(sc.style.getPropertyValue("--chat-nav-clearance")).toBe("");
-    const overlay = scrollerWith(500, 600);
-    Object.defineProperty(overlay, "offsetWidth", { value: 500 });
-    act(() => root.render(<NavRail ticks={[tick(1), tick(2)]} scroller={overlay} onJump={() => {}} reset="example/overlay" />));
+    const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
+    expect(rail.style.right).toBe(`${M.edgeGap + 10}px`); // offsetWidth − clientWidth: a 10 px scrollbar
+    expect(rail.style.left).toBe("");
+    act(() => rail.focus());
+    expect(host.querySelector("[data-nav-preview]")).not.toBeNull();
+    width = 1000;
+    finePointer.fireResize([{ target: sc }]);
     await settle();
-    expect(host.querySelector<HTMLElement>("[data-nav-rail]")!.style.right).toBe(`${M.edgeGap}px`);
+    expect(host.querySelector("[data-nav-rail]")).toBeNull();
+    expect(document.activeElement).not.toBe(rail);
+    expect(sc.style.cssText).toBe("");
+    width = 1200;
+    finePointer.fireResize([{ target: sc }]);
+    await settle();
+    expect(host.querySelector("[data-nav-rail]")).not.toBeNull();
+    expect(host.querySelector("[data-nav-preview]")).toBeNull();
   });
 
   it("rearms a frame cancelled by StrictMode's initial effect replay", async () => {
@@ -142,18 +151,18 @@ describe("NavRail", () => {
     expect(commits).toBeGreaterThan(1); // the mount, then the measure that draws it
   });
 
-  it("uses equal short marks before hover and after exit, including the current input", async () => {
+  it("restores calm marks and a distinct current input after hover or focus", async () => {
     const sc = scrollerWith(700, 600);
     const row = document.createElement("div");
     row.dataset.line = "seg:1";
     row.append(document.createElement("div"));
-    sc.append(row);
+    sc.firstElementChild!.append(row);
     act(() => root.render(<NavRail ticks={[tick(1), tick(2), tick(3)]} scroller={sc} onJump={() => {}} reset="example/idle-width" />));
     await settle();
     const marks = () => [...host.querySelectorAll<HTMLElement>("[data-nav-mark]")];
     const short = () => {
-      expect(marks().map((mark) => mark.style.width)).toEqual(Array(3).fill(`${M.tickWidth}px`));
-      expect(marks().map((mark) => mark.style.height)).toEqual(Array(3).fill(`${M.tickHeight}px`));
+      expect(marks().map((mark) => mark.style.width)).toEqual([M.currentWidth, M.tickWidth, M.tickWidth].map((n) => `${n}px`));
+      expect(marks().map((mark) => mark.style.height)).toEqual([M.currentHeight, M.tickHeight, M.tickHeight].map((n) => `${n}px`));
       expect(marks()[0].dataset.navMark).toBe("current");
       expect(marks()[0].classList.contains("bg-ink")).toBe(true);
       expect(marks()[0].style.opacity).toBe("1");
@@ -184,7 +193,7 @@ describe("NavRail", () => {
     const row = document.createElement("div");
     row.dataset.line = "seg:1";
     row.append(document.createElement("div"));
-    sc.append(row);
+    sc.firstElementChild!.append(row);
     let finish!: () => void;
     const jump = new Promise<void>((resolve) => { finish = resolve; });
     act(() => root.render(<NavRail ticks={[tick(1), tick(2)]} scroller={sc} onJump={() => jump} reset="example/pending" />));
@@ -235,14 +244,13 @@ describe("NavRail", () => {
     expect(reads).toBe(0); // no clientWidth / clientHeight
     expect(boxes).not.toHaveBeenCalled();
     expect(lines).not.toHaveBeenCalled();
-    expect(listen).not.toHaveBeenCalled(); // no scroll listener, so the idle timer is never armed
+    expect(listen).not.toHaveBeenCalled();
   });
 
   it("does not paint a frozen rail when a precise pointer comes back", async () => {
     const width = { value: 1200 };
-    const sc = document.createElement("div");
+    const sc = scrollerWith(width.value, 600, 880);
     Object.defineProperty(sc, "clientWidth", { get() { return width.value; } });
-    Object.defineProperty(sc, "clientHeight", { value: 600 });
     let watch = false;
     let flashed = false;
     act(() => root.render(
@@ -253,7 +261,7 @@ describe("NavRail", () => {
     await settle();
     expect(host.querySelectorAll("[data-nav-rail] button")).toHaveLength(8);
     // the chat then loses its margin (a rotation, a panel) while the pointer is gone
-    width.value = 700;
+    width.value = 950;
     act(() => { finePointer.set(false); });
     await settle();
     expect(host.querySelector("[data-nav-rail]")).toBeNull();
@@ -261,7 +269,7 @@ describe("NavRail", () => {
     act(() => { finePointer.set(true); });
     expect(flashed).toBe(false); // the commit that learns the pointer is back must not draw the old geometry
     await settle();
-    expect(host.querySelectorAll("[data-nav-rail] button")).toHaveLength(8); // the right edge works in narrow desktops too
+    expect(host.querySelector("[data-nav-rail]")).toBeNull();
   });
 
   it("does not restore a hover preview after the precise pointer comes back", async () => {
@@ -282,21 +290,66 @@ describe("NavRail", () => {
     expect(host.querySelector("[data-nav-rail-preview]")).toBeNull();
   });
 
-  it("dismisses a hover card synchronously while the rail's independent idle timer remains", async () => {
+  it("dismisses a bold query and reply preview immediately on pointer exit", async () => {
     const sc = scrollerWith(700, 600);
     act(() => root.render(<NavRail ticks={[{ ...tick(1), answerExcerpt: "A short response." }, tick(2)]} scroller={sc} onJump={() => {}} reset="example/exit" />));
     await settle();
-    vi.useFakeTimers();
     const button = host.querySelector("button")!;
     act(() => button.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
     const surface = host.querySelector<HTMLElement>("[data-nav-preview-surface]")!;
     expect(surface.style.padding).toBe(`${M.previewPadding}px`);
     expect(surface.classList.contains("rounded-nav-preview")).toBe(true);
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe("question 1");
     expect(host.querySelector("[data-nav-preview-title]")?.classList.contains("truncate")).toBe(true);
-    expect(host.querySelector("[data-nav-preview-excerpt]")?.classList.contains("line-clamp-2")).toBe(true);
+    expect(host.querySelector("[data-nav-preview-title]")?.classList.contains("font-semibold")).toBe(true);
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("A short response.");
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.classList.contains("line-clamp-3")).toBe(true);
     act(() => button.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })));
-    expect(host.querySelector("[data-nav-preview]")).toBeNull(); // no timer advancement
-    expect(host.querySelector<HTMLElement>("[data-nav-rail]")!.dataset.visible).toBe("true");
+    expect(host.querySelector("[data-nav-preview]")).toBeNull();
+    expect(host.querySelector("[data-nav-rail]")).not.toBeNull();
+  });
+
+  it("describes attachment-only and answer-only inputs, and uses an ordinal for bare positions", async () => {
+    const ticks: NavRailTick[] = [
+      { id: "image", preview: "", ordinal: 1, attachmentsOnly: 2 },
+      { id: "answer", preview: "", ordinal: 2, answerExcerpt: "An indexed reply." },
+      { id: "position", preview: "", ordinal: 3 },
+    ];
+    act(() => root.render(<NavRail ticks={ticks} scroller={scrollerWith(700, 600)} onJump={() => {}} reset="example/fallbacks" />));
+    await settle();
+    const buttons = host.querySelectorAll("button");
+    const hover = (i: number) => act(() => buttons[i].dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
+    hover(0);
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe(t("chat-navrail.attachments", { count: 2 }));
+    hover(1);
+    expect(host.querySelector("[data-nav-preview-title]")).toBeNull();
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("An indexed reply.");
+    expect(buttons[1].getAttribute("aria-label")).toContain("An indexed reply.");
+    hover(2);
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe(t("chat-navrail.input", { index: 3 }));
+    expect(host.querySelector("[data-nav-preview-excerpt]")).toBeNull();
+  });
+
+  it.each([
+    // a pointer's overlay scrollbar takes no width but shows over the pane's edge: keep the ordinary gap
+    { name: "a pointer over an overlay scrollbar", fine: true, scrollbar: 0, right: M.edgeGap, inset: M.edgeGap },
+    { name: "a pointer beside a classic scrollbar", fine: true, scrollbar: 15, right: M.compactEdge + 15, inset: M.compactEdge },
+    { name: "a touch screen", fine: false, scrollbar: 0, right: M.compactEdge, inset: M.compactEdge },
+  ])("gives a phone-width pane's rail its own room at the transcript's right edge ($name)", async ({ fine, scrollbar, right, inset }) => {
+    finePointer.matches = fine;
+    const sc = scrollerWith(400, 600, 400);
+    Object.defineProperty(sc, "offsetWidth", { value: 400 + scrollbar });
+    const ticks = Array.from({ length: M.compactMinTicks }, (_, i) => tick(i));
+    act(() => root.render(<NavRail ticks={ticks} scroller={sc} onJump={() => {}} reset="example/compact" marks={new Map()} />));
+    await settle();
+    const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
+    expect(rail.dataset.navCompact).toBe("true");
+    expect(rail.style.right).toBe(`${right}px`);
+    expect(sc.hasAttribute("data-nav-compact")).toBe(true);
+    expect(sc.style.getPropertyValue("--nav-compact-inset")).toBe(`${inset + M.width + M.previewGap}px`);
+    act(() => root.unmount());
+    root = createRoot(host);
+    expect(sc.hasAttribute("data-nav-compact")).toBe(false);
   });
 
   it("keeps a preview across the rail/card hit zones but closes immediately when both are left", async () => {
@@ -309,7 +362,10 @@ describe("NavRail", () => {
     const card = host.querySelector<HTMLElement>("[data-nav-preview]")!;
     act(() => button.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: card })));
     expect(host.querySelector("[data-nav-preview]")).toBe(card);
+    // the card opens leftward, toward the transcript, its padding bridging back to the rail
+    expect(card.style.right).toBe(`${M.width}px`);
     expect(card.style.paddingRight).toBe(`${M.previewGap}px`);
+    expect(card.style.left).toBe("");
     const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
     rail.setPointerCapture = vi.fn();
     const press = new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 });
@@ -359,12 +415,14 @@ describe("NavRail", () => {
     await settle();
     const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
     const button = host.querySelector("button")!;
-    rail.setPointerCapture = vi.fn();
-    rail.releasePointerCapture = vi.fn();
+    const track = rail.querySelector<HTMLElement>("[data-nav-track]")!;
+    track.setPointerCapture = vi.fn();
+    track.releasePointerCapture = vi.fn();
+    track.getBoundingClientRect = () => ({ top: 288 } as DOMRect);
     const pointer = (type: string) => {
       const e = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientY: 300 });
       Object.defineProperty(e, "pointerId", { value: 7 });
-      act(() => rail.dispatchEvent(e));
+      act(() => track.dispatchEvent(e));
     };
     act(() => button.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
     pointer("pointerdown");
@@ -377,25 +435,69 @@ describe("NavRail", () => {
     expect([...host.querySelectorAll<HTMLElement>("[data-nav-mark]")].every((mark) => mark.style.width === `${M.tickWidth}px`)).toBe(true);
   });
 
-  it("starts hidden, wakes for scrolling and keyboard focus, and fades after quiet", async () => {
+  it("stays visible at rest without a body scroll or hover to reveal it", async () => {
     const sc = scrollerWith(700, 600);
-    act(() => root.render(<NavRail ticks={[tick(1), tick(2)]} scroller={sc} onJump={() => {}} reset="example/s1" />));
-    await settle();
-    const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
-    expect(rail.dataset.visible).toBe("false");
     vi.useFakeTimers();
-    act(() => sc.dispatchEvent(new Event("scroll")));
-    expect(rail.dataset.visible).toBe("true");
-    await act(async () => vi.advanceTimersByTimeAsync(2100));
-    expect(rail.dataset.visible).toBe("false");
+    act(() => root.render(<NavRail ticks={[tick(1), tick(2)]} scroller={sc} onJump={() => {}} reset="example/s1" />));
+    act(() => vi.advanceTimersByTime(32));
+    const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
+    expect(getComputedStyle(rail).opacity || "1").toBe("1");
     act(() => rail.focus());
-    expect(rail.dataset.visible).toBe("true");
-    await act(async () => vi.advanceTimersByTimeAsync(2100));
-    expect(rail.dataset.visible).toBe("true");
     act(() => rail.blur());
-    await act(async () => vi.advanceTimersByTimeAsync(2100));
-    expect(rail.dataset.visible).toBe("false");
-    vi.useRealTimers();
+    act(() => vi.advanceTimersByTime(3000));
+    expect(host.querySelector("[data-nav-rail]")).toBe(rail);
+    expect(getComputedStyle(rail).opacity || "1").toBe("1");
+    expect(host.querySelector("[data-nav-preview]")).toBeNull();
+  });
+
+  it("scrolls the 240-input track by native pixels and keeps it independent of the transcript", async () => {
+    const sc = scrollerWith(700, 600);
+    sc.scrollBy = vi.fn();
+    act(() => root.render(<NavRail ticks={Array.from({ length: 240 }, (_, i) => tick(i))} scroller={sc} onJump={() => {}} reset="example/wheel" />));
+    await settle();
+    const el = host.querySelector<HTMLElement>("[data-nav-track]")!;
+    const first = () => Number(el.querySelector("button")?.dataset.tick);
+    const tail = first();
+    expect(tail).toBeGreaterThan(100);
+    const wheel = (deltaY: number) => act(() => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY, bubbles: true }));
+      // jsdom dispatches the wheel event without applying the browser's default scrolling.
+      el.scrollTop += deltaY;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    wheel(-2 * M.minTickPitch);
+    expect(first()).toBe(tail - 2);
+    wheel(-el.scrollTop);
+    expect(first()).toBe(0);
+    wheel(800);
+    expect(first()).toBe(Math.floor(800 / M.minTickPitch) - M.overscan);
+    expect(el.querySelectorAll("button").length).toBeLessThan(100);
+    expect(sc.scrollBy).not.toHaveBeenCalled();
+    expect(sc.scrollTop).toBe(0);
+  });
+
+  it("follows the reading position only when the rail is idle", async () => {
+    const sc = scrollerWith(700, 156);
+    const ticks = Array.from({ length: 240 }, (_, i) => tick(i));
+    for (const [id, top] of [[0, 0], [200, 1800]]) {
+      const line = sc.firstElementChild!.appendChild(document.createElement("div"));
+      line.dataset.line = `seg:${id}`;
+      const row = line.appendChild(document.createElement("div"));
+      row.getBoundingClientRect = () => ({ top: top - sc.scrollTop } as DOMRect);
+    }
+    act(() => root.render(<NavRail ticks={ticks} scroller={sc} onJump={() => {}} reset="example/active" />));
+    await settle();
+    const first = host.querySelector('[data-tick="0"]')!;
+    const track = host.querySelector<HTMLElement>("[data-nav-track]")!;
+    act(() => first.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
+    act(() => { sc.scrollTop = 1800; sc.dispatchEvent(new Event("scroll")); });
+    await settle();
+    expect(track.scrollTop).toBe(0);
+    act(() => first.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })));
+    act(() => sc.dispatchEvent(new Event("scroll")));
+    await settle();
+    expect(track.scrollTop).toBeGreaterThan(1000);
+    expect(host.querySelector('[aria-current="true"]')?.getAttribute("data-tick")).toBe("200");
   });
 
   it("selects every loaded input with the keyboard in a bounded window without jumping until Enter", async () => {
@@ -444,12 +546,14 @@ describe("NavRail", () => {
     render([tick(2), tick(3), tick(4)]);
     await settle();
     const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
-    rail.setPointerCapture = vi.fn();
-    rail.releasePointerCapture = vi.fn();
+    const track = rail.querySelector<HTMLElement>("[data-nav-track]")!;
+    track.setPointerCapture = vi.fn();
+    track.releasePointerCapture = vi.fn();
+    track.getBoundingClientRect = () => ({ top: 288 } as DOMRect);
     const pointer = (type: string, y: number) => {
       const e = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientY: y });
       Object.defineProperty(e, "pointerId", { value: 7 });
-      act(() => rail.dispatchEvent(e));
+      act(() => track.dispatchEvent(e));
     };
     pointer("pointerdown", 291);
     render([tick(0), tick(1), tick(2), tick(3), tick(4)]);
@@ -458,7 +562,7 @@ describe("NavRail", () => {
     expect(host.querySelector("[data-nav-preview]")?.textContent).toBe("question 3");
     expect(jump).not.toHaveBeenCalled();
     pointer("pointerup", 300);
-    act(() => host.querySelector('[data-tick="3"]')!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    act(() => host.querySelector('[data-tick="3"]')!.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 })));
     expect(jump).toHaveBeenCalledTimes(1);
     expect(jump).toHaveBeenLastCalledWith("seg:3");
     pointer("pointerdown", 291);
@@ -470,9 +574,7 @@ describe("NavRail", () => {
 
   it("reads rows from the content's own children, and does no per-message layout reads on scroll frames", async () => {
     const sc = scrollerWith(700, 600);
-    const content = document.createElement("div");
-    content.dataset.chatContent = "";
-    sc.append(content);
+    const content = sc.firstElementChild!;
     const boxes = Array.from({ length: 40 }, (_, i) => {
       const row = document.createElement("div");
       row.dataset.line = `seg:${i}`;
@@ -517,8 +619,10 @@ describe("NavRail", () => {
       expect(buttons.map((b) => Boolean(b.querySelector("[data-question-dot]")))).toEqual([false, true, true, false, false]);
       const width = (b: HTMLElement) => parseFloat(b.querySelector<HTMLElement>("[data-nav-mark]")!.style.width);
       expect(width(buttons[2])).toBeCloseTo(width(buttons[1]) * M.followWidth);
-      // something in progress or unread keeps the rail shown
-      expect(host.querySelector("[data-nav-rail]")!.className).toContain("opacity-100");
+      act(() => buttons[2].dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
+      const state = host.querySelector("[data-nav-preview-state]");
+      expect(state?.textContent).toBe(t("chat-navrail.follow_state", { state: t("chat-navrail.state_unread") }));
+      expect(state?.parentElement?.querySelector("[data-nav-preview-title]")?.textContent).toBe("question 3");
     });
 
     it("announces the state with a keyboard selection", async () => {
@@ -529,7 +633,7 @@ describe("NavRail", () => {
       expect(host.querySelector('[aria-live="polite"]')?.textContent).toContain(t("chat-navrail.state_pending"));
     });
 
-    it("works on a touch screen only with states: a tap jumps", async () => {
+    it("keeps touch navigation with states in wide and compact long chats", async () => {
       finePointer.matches = false;
       const jumps: string[] = [];
       act(() => root.render(<NavRail ticks={five()} scroller={scrollerWith(390, 700)} onJump={(id) => { jumps.push(id); }} reset="example/touch" />));
@@ -537,20 +641,30 @@ describe("NavRail", () => {
       expect(host.querySelector("[data-nav-rail]")).toBeNull();
       act(() => root.render(<NavRail ticks={five()} scroller={scrollerWith(390, 700)} onJump={(id) => { jumps.push(id); }} reset="example/touch" marks={marks} />));
       await settle();
+      expect(host.querySelector("[data-nav-rail]")).toBeNull();
+      act(() => root.render(<NavRail ticks={five()} scroller={scrollerWith(1200, 700, 880)} onJump={(id) => { jumps.push(id); }} reset="example/touch" marks={marks} />));
+      await settle();
       const rail = host.querySelector<HTMLElement>("[data-nav-rail]")!;
       expect(rail.dataset.navTouch).toBe("true");
-      expect(rail.style.touchAction).toBe("none");
+      expect(rail.querySelector<HTMLElement>("[data-nav-track]")?.style.touchAction).toBe("none");
       act(() => host.querySelectorAll<HTMLElement>("button[data-tick]")[1].click());
       expect(jumps).toEqual(["seg:2"]);
+
+      const compact = scrollerWith(390, 700);
+      const long = Array.from({ length: 120 }, (_, i) => tick(i + 1));
+      act(() => root.render(<NavRail ticks={long} scroller={compact} onJump={(id) => { jumps.push(id); }} reset="example/touch" marks={marks} />));
+      await settle();
+      expect(compact.hasAttribute("data-nav-compact")).toBe(true);
+      const strip = host.querySelector<HTMLElement>("[data-nav-track]")!;
+      expect(strip.style.touchAction).toBe("none");
+      act(() => strip.querySelector<HTMLElement>('[data-tick="119"]')!.click());
+      expect(jumps).toEqual(["seg:2", "seg:120"]);
     });
   });
 
-  it("skips full layout reads and redundant clearance writes during streaming tail mutations while keeping scroll, hover and jump intact", async () => {
+  it("keeps cached geometry during tail mutations and text-only tick updates while scroll, hover and jump still work", async () => {
     const sc = scrollerWith(700, 600);
-    const content = document.createElement("div");
-    content.dataset.chatContent = "";
-    Object.defineProperty(content, "clientWidth", { value: 700, configurable: true });
-    sc.append(content);
+    const content = sc.firstElementChild!;
     const boxes = Array.from({ length: 12 }, (_, i) => {
       const row = document.createElement("div");
       row.dataset.line = `seg:${i}`;
@@ -561,12 +675,10 @@ describe("NavRail", () => {
       return child;
     });
     const jump = vi.fn();
-    const setPropSpy = vi.spyOn(sc.style, "setProperty");
-    act(() => root.render(<NavRail ticks={boxes.map((_, i) => tick(i))} scroller={sc} onJump={jump} reset="example/stream-tail" />));
+    const ticks = boxes.map((_, i) => tick(i));
+    const render = (positions: NavRailTick[]) => act(() => root.render(<NavRail ticks={positions} scroller={sc} onJump={jump} reset="example/stream-tail" />));
+    render(ticks);
     await settle();
-    expect(setPropSpy).toHaveBeenCalledWith("--chat-nav-clearance", expect.any(String));
-
-    setPropSpy.mockClear();
     for (const child of boxes) vi.mocked(child.getBoundingClientRect).mockClear();
 
     // Stream DOM nodes into the last tick's body, an untracked assistant `[data-line]` reply after it,
@@ -592,10 +704,10 @@ describe("NavRail", () => {
     nextReplyLine.dataset.line = "reply:12";
     nextReplyLine.append(document.createElement("div"));
     content.append(nextReplyLine);
+    render(ticks.map((tick) => ({ ...tick, answerExcerpt: "New excerpt." })));
     await settle();
 
     for (const child of boxes) expect(child.getBoundingClientRect).not.toHaveBeenCalled();
-    expect(setPropSpy).not.toHaveBeenCalled();
 
     // Scroll highlighting, hover preview, and clicking to jump still work accurately.
     act(() => { sc.scrollTop = 420; sc.dispatchEvent(new Event("scroll")); });
@@ -603,7 +715,8 @@ describe("NavRail", () => {
     expect(host.querySelector('[aria-current="true"]')?.getAttribute("data-tick")).toBe("4");
     const target = host.querySelector<HTMLElement>('[data-tick="2"]')!;
     act(() => target.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
-    expect(host.querySelector("[data-nav-preview]")?.textContent).toBe("question 2");
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe("question 2");
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("New excerpt.");
     act(() => target.click());
     expect(jump).toHaveBeenCalledWith("seg:2");
   });
@@ -612,7 +725,7 @@ describe("NavRail", () => {
     vi.useFakeTimers();
     let scWidth = 700;
     let scHeight = 600;
-    let contentWidth = 700;
+    let contentWidth = 500;
     const sc = document.createElement("div");
     Object.defineProperty(sc, "clientWidth", { get: () => scWidth });
     Object.defineProperty(sc, "clientHeight", { get: () => scHeight });
@@ -633,33 +746,32 @@ describe("NavRail", () => {
       return child;
     });
 
-    const setPropSpy = vi.spyOn(sc.style, "setProperty");
     act(() => root.render(<NavRail ticks={tops.map((_, i) => tick(i))} scroller={sc} onJump={() => {}} reset="example/resize-throttle" />));
+    const paddedWidth = 64;
+    const resizeContent = (height: number) => finePointer.fireResize([{ target: content, contentRect: { width: contentWidth - paddedWidth, height } }]);
+    resizeContent(800);
     act(() => { vi.advanceTimersByTime(32); });
     expect(host.querySelectorAll("[data-nav-rail] button")).toHaveLength(8);
 
-    setPropSpy.mockClear();
     for (const child of boxes) vi.mocked(child.getBoundingClientRect).mockClear();
 
     // Burst of height-only content growth (streaming) + auto-scroll within the throttle window.
     for (let n = 1; n <= 5; n++) {
-      finePointer.fireResize([{ target: content, contentRect: { width: 700, height: 800 + n * 24 } }]);
+      resizeContent(800 + n * 24);
       act(() => { sc.scrollTop = 700 + n * 24; sc.dispatchEvent(new Event("scroll")); });
       act(() => { vi.advanceTimersByTime(32); });
     }
     // No full row scan happened during the burst.
     for (let i = 0; i < boxes.length - 1; i++) expect(boxes[i].getBoundingClientRect).not.toHaveBeenCalled();
-    expect(setPropSpy).not.toHaveBeenCalled();
 
     // After the observer throttle fires, only the tail anchor is spot-checked and earlier rows stay untouched.
     act(() => { vi.advanceTimersByTime(NAV_RAIL_OBSERVER_MS + 32); });
     for (let i = 0; i < boxes.length - 1; i++) expect(boxes[i].getBoundingClientRect).not.toHaveBeenCalled();
     expect(boxes[boxes.length - 1].getBoundingClientRect).toHaveBeenCalledTimes(1);
-    expect(setPropSpy).not.toHaveBeenCalled();
 
     // An earlier row shifts (e.g., image load above the tail): the spot-check detects the tail moved and re-measures all rows.
     for (let i = 3; i < tops.length; i++) tops[i] += 150;
-    finePointer.fireResize([{ target: content, contentRect: { width: 700, height: 1100 } }]);
+    resizeContent(1100);
     act(() => { vi.advanceTimersByTime(NAV_RAIL_OBSERVER_MS + 32); });
     for (const child of boxes) expect(child.getBoundingClientRect).toHaveBeenCalled();
     act(() => { sc.scrollTop = 440; sc.dispatchEvent(new Event("scroll")); });
@@ -667,23 +779,20 @@ describe("NavRail", () => {
     // Row 3 is now at top 450, so scrollTop 440 + activeOffset 40 = 480 selects tick 3 instead of tick 4.
     expect(host.querySelector('[aria-current="true"]')?.getAttribute("data-tick")).toBe("3");
 
-    // Window / scroller resize re-measures immediately on the next frame and updates clearance when width changes.
-    setPropSpy.mockClear();
+    // A scroller resize refreshes the offsets on the next frame.
+    for (const child of boxes) vi.mocked(child.getBoundingClientRect).mockClear();
     scWidth = 1200;
     scHeight = 500;
     contentWidth = 880;
     finePointer.fireResize([{ target: sc, contentRect: { width: 1200, height: 500 } }]);
     act(() => { vi.advanceTimersByTime(32); });
-    expect(setPropSpy).toHaveBeenCalledWith("--chat-nav-clearance", "0px");
+    for (const child of boxes) expect(child.getBoundingClientRect).toHaveBeenCalledOnce();
   });
 
   it("re-measures when an earlier disclosure mutates and coalesces bursts inside earlier rows", async () => {
     vi.useFakeTimers();
     const sc = scrollerWith(700, 600);
-    const content = document.createElement("div");
-    content.dataset.chatContent = "";
-    Object.defineProperty(content, "clientWidth", { value: 700 });
-    sc.append(content);
+    const content = sc.firstElementChild!;
     const tops = [0, 100, 200, 300];
     const boxes = tops.map((_, i) => {
       const row = document.createElement("div");
@@ -717,5 +826,72 @@ describe("NavRail", () => {
     expect(boxes[2].getBoundingClientRect).not.toHaveBeenCalled();
     act(() => { vi.advanceTimersByTime(NAV_RAIL_OBSERVER_MS); });
     expect(boxes[2].getBoundingClientRect).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders comment-only, multi-comment, comment+query, and lazy-preview cards cleanly with 12px spacing", async () => {
+    const ticks: NavRailTick[] = [
+      { id: "seg:plain", ordinal: 1, preview: "Plain question", answerExcerpt: "Plain answer." },
+      { id: "seg:c1", ordinal: 2, preview: "", comments: ["Use exponential backoff with jitter"], answerExcerpt: "Added backoff." },
+      {
+        id: "seg:c3", ordinal: 3, preview: "",
+        comments: ["Tighten the intro", "Widen tick pitch to 12px", "Verify dark contrast"],
+        answerExcerpt: "Updated all three spots.",
+      },
+      {
+        id: "seg:cq", ordinal: 4, preview: "Please update tests too",
+        comments: ["Keep preview bridge seamless", "Preserve plain turn look"],
+        answerExcerpt: "Tests updated and passing.",
+      },
+      { id: "seg:lazy", ordinal: 5, preview: "", loadPreview: true },
+    ];
+    const previewAt = (idx: number) => idx === 4
+      ? { loading: false, excerpt: { id: "u5#0", seq: 9, preview: "Apply fixes · Use 12px pitch", answer: "Applied lazily." } }
+      : undefined;
+    act(() => root.render(<NavRail ticks={ticks} scroller={scrollerWith(1000, 600)} onJump={() => {}} previewAt={previewAt} reset="example/comments" />));
+    await settle();
+
+    const buttons = [...host.querySelectorAll<HTMLButtonElement>("button[data-tick]")];
+    expect(buttons[0].style.height).toBe("12px");
+    const hover = (i: number) => act(() => buttons[i].dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
+
+    // Plain turn keeps exact existing structure (no comment badge or block).
+    hover(0);
+    // the card opens leftward from the right-gutter rail: its bridge to the rail is on its right
+    expect(host.querySelector<HTMLElement>("[data-nav-preview]")?.style.paddingRight).toBe("12px");
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe("Plain question");
+    expect(host.querySelector("[data-nav-preview-comment-badge]")).toBeNull();
+    expect(host.querySelector("[data-nav-preview-comments]")).toBeNull();
+
+    // Single comment-only turn surfaces concrete comment note prominently with localized comment badge.
+    hover(1);
+    expect(host.querySelector("[data-nav-preview-comment-badge]")?.textContent).toBe(t("chat-navrail.comment_count", { count: 1 }));
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe("Use exponential backoff with jitter");
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("Added backoff.");
+    expect(buttons[1].getAttribute("aria-label")).toContain("Use exponential backoff with jitter");
+
+    // Multi-comment-only turn renders numbered notes plus overflow count.
+    hover(2);
+    expect(host.querySelector("[data-nav-preview-comment-badge]")?.textContent).toBe(t("chat-navrail.comment_count", { count: 3 }));
+    expect([...host.querySelectorAll("[data-nav-preview-comment-item]")].map((el) => el.textContent)).toEqual([
+      "1Tighten the intro",
+      "2Widen tick pitch to 12px",
+    ]);
+    expect(host.querySelector("[data-nav-preview-comment-more]")?.textContent).toBe(t("chat-navrail.comment_more", { count: 1 }));
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("Updated all three spots.");
+
+    // Comment + query turn shows query as primary title and concrete comments in secondary block above answer excerpt.
+    hover(3);
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe("Please update tests too");
+    expect(host.querySelector("[data-nav-preview-comment-badge]")?.textContent).toBe(t("chat-navrail.comment_count", { count: 2 }));
+    expect([...host.querySelectorAll("[data-nav-preview-comment-item]")].map((el) => el.textContent)).toEqual([
+      "1Keep preview bridge seamless",
+      "2Preserve plain turn look",
+    ]);
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("Tests updated and passing.");
+
+    // Unloaded lazy-preview turn renders server-provided comment+query preview cleanly.
+    hover(4);
+    expect(host.querySelector("[data-nav-preview-title]")?.textContent).toBe("Apply fixes · Use 12px pitch");
+    expect(host.querySelector("[data-nav-preview-excerpt]")?.textContent).toBe("Applied lazily.");
   });
 });

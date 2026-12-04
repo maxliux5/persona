@@ -54,7 +54,7 @@ func TestAgyPaneTranscriptMapping(t *testing.T) {
 			{seq: 1, role: "user", kind: "text", text: "Check files"},
 			{seq: 2, role: "assistant", kind: "thinking", text: "Listing files first"},
 			{seq: 2, role: "assistant", kind: "text", text: "I will list the directory."},
-			{seq: 2, role: "assistant", kind: "tool_use", tool: "Bash", input: `{"command":"ls -la","description":"List files"}`, pair: 1},
+			{seq: 2, role: "assistant", kind: "tool_use", tool: "Bash", input: `{"command":"ls -la","description":"List files","toolSummary":"List files"}`, pair: 1},
 			{seq: 3, role: "user", kind: "tool_result", text: "total 0\n", pair: 1},
 		}},
 		{"edge_cases", edges, 6, []mapped{
@@ -143,6 +143,15 @@ func TestAgyContextResourceHistory(t *testing.T) {
 		{"similar scheme", "Content of persona-context-extra:///snapshot.txt:\n" + context + user, "Content of persona-context-extra:///snapshot.txt:\n" + user},
 		{"quoted label", "Example:\n" + label + user, "Example:\n" + label + user},
 		{"incomplete envelope", label + "<persona-context>unfinished", label + "<persona-context>unfinished"},
+		{"leading resource with literal context tags", label + "<persona-context><persona-context>inner</persona-context>outer</persona-context>" + user, user},
+		{"leading resource with nested prose", label + "<persona-context>outer\n<persona-context>inner</persona-context>\n\nGenerated prose\n</persona-context>\n" + user, user},
+		{"trailing resource", user + "\n\n" + label + context, user},
+		{"trailing resource with literal context tags", user + "\n\n" + label + "<persona-context><persona-context>inner</persona-context>outer</persona-context>", user},
+		{"trailing resource before user prose", user + "\n\n" + label + "<persona-context>generated</persona-context>\n\nMy example: <persona-context>user</persona-context>", user + "\n\nMy example:"},
+		{"resources around user prose", user + "\n\n" + label + context + "\n\nkeep me\n\n" + label + context, user + "\n\nkeep me"},
+		{"trailing view errors", user + "\n\n<persona-view-errors>bad</persona-view-errors>", user},
+		{"malformed trailing URI", user + "\n\nContent of persona-context:// /snapshot.txt:\n" + context, user + "\n\nContent of persona-context:// /snapshot.txt:"},
+		{"quoted trailing label", "Example: " + label + context, "Example: Content of persona-context:///snapshot.txt:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			content, err := json.Marshal(tc.content)
@@ -217,6 +226,10 @@ func TestAgyToolInput(t *testing.T) {
 			wantWrite(path, "line1\n"+transcript.ApproximateClipNote(14)), true},
 		{"tail cut after escaped backslash", "write_to_file", "Write", written(encode(path), "\"line1\\n\\\\\n<truncated 8 bytes>"),
 			wantWrite(path, "line1\n\\"+transcript.ApproximateClipNote(15)), true},
+		{"encoded read", "read_file", "Read", map[string]string{"Path": encode(path)},
+			map[string]string{"file_path": path}, false},
+		{"encoded command", "run_command", "Bash", map[string]string{"CommandLine": encode("go test ./..."), "toolSummary": encode("Run tests")},
+			map[string]string{"command": "go test ./...", "description": "Run tests", "toolSummary": "Run tests"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := json.Marshal(tc.args)
@@ -230,6 +243,30 @@ func TestAgyToolInput(t *testing.T) {
 			tool, input := agyToolInput(tc.tool, raw, tc.truncated)
 			if tool != tc.wantTool || string(input) != string(want) {
 				t.Fatalf("tool input = %s %s, want %s %s", tool, input, tc.wantTool, want)
+			}
+		})
+	}
+}
+
+func TestAgyToolInputRetainsActivityDetails(t *testing.T) {
+	for _, tc := range []struct{ test, tool, raw, name, want string }{
+		{"encoded command", "run_command", `{"CommandLine":"\"gh issue list\"","Cwd":"\"/project\"","toolSummary":"\"List open issues\"","WaitMsBeforeAsync":"250","IsDaemon":"false"}`,
+			"Bash", `{"IsDaemon":false,"WaitMsBeforeAsync":250,"command":"gh issue list","cwd":"/project","description":"List open issues","toolSummary":"List open issues"}`},
+		{"command with legacy cwd description", "run_command", `{"CommandLine":"pwd","Cwd":"/project"}`,
+			"Bash", `{"command":"pwd","cwd":"/project","description":"/project"}`},
+		{"subagent", "invoke_subagent", `{"Role":"research","Subagents":[{"Prompt":"Find examples"}],"toolSummary":"Gather references"}`,
+			"Agent", `{"Role":"research","description":"Gather references","prompt":"[{\"Prompt\":\"Find examples\"}]","toolSummary":"Gather references"}`},
+		{"source search", "grep_search", `{"Query":"ready","SearchPath":"/project","MatchPerLine":true,"toolSummary":"Find readiness checks"}`,
+			"Grep", `{"MatchPerLine":true,"path":"/project","pattern":"ready","toolSummary":"Find readiness checks"}`},
+		{"MCP lookup", "mcp__example__lookup", `{"query":"example","toolSummary":"Find examples"}`,
+			"mcp__example__lookup", `{"query":"example","toolSummary":"Find examples"}`},
+		{"numeric line bounds", "read_file", `{"Path":"\"/example/file.go\"","StartLine":"1","EndLine":"260"}`,
+			"Read", `{"EndLine":260,"StartLine":1,"file_path":"/example/file.go"}`},
+	} {
+		t.Run(tc.test, func(t *testing.T) {
+			name, input := agyTool(tc.tool, json.RawMessage(tc.raw))
+			if name != tc.name || string(input) != tc.want {
+				t.Fatalf("tool input = %s %s, want %s %s", name, input, tc.name, tc.want)
 			}
 		})
 	}
@@ -501,5 +538,19 @@ func TestAgyToolOutputStripsTimestampHeadersWithoutAlteringPlainText(t *testing.
 	history := mapAgySteps(steps, time.Time{}, nil)
 	if len(history.items) != 4 || history.items[2].Kind != "tool_result" || history.items[2].Text != receipt {
 		t.Fatalf("mapped items = %+v, want stripped receipt %q", history.items, receipt)
+	}
+}
+
+func TestAgyUserTextPreservesAttributedQuoteWithLiteralContextTag(t *testing.T) {
+	legacy := compat.ContextNames()[0]
+	snapshot := "<persona-context>\n- 现在：2026-11-27 12:29\n</persona-context>\n\n"
+	for _, quote := range []string{
+		"<" + legacy + ` kind="quote" title="Persona" url="" msg="m1">` + "\n正文含 <" + legacy + "> 标签\n</" + legacy + ">\n\n修",
+		`<persona-context kind="quote" title="Persona" url="" msg="m1">` + "\n正文含 <persona-context> 标签\n</persona-context>\n\n修",
+		`<persona-context kind="quote" title="Persona" url="" msg="m1">` + "\n正文含 &lt;persona-context> 和 &lt;/persona-context>\n</persona-context>\n\n修",
+	} {
+		if got := agyUserText(snapshot + quote); got != quote {
+			t.Errorf("agyUserText = %q, want %q", got, quote)
+		}
 	}
 }

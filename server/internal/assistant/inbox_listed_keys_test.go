@@ -21,6 +21,8 @@ var listedDrops = map[string]string{
 	// The item's bookkeeping, persisted, not listed (inbox.go: InboxItem).
 	"context":                 "the conversation as text, for triage and Hand to AI; GET /api/v1/inbox/{id} returns it",
 	"last":                    "bookkeeping: the newest message position or mail uid",
+	"external_asked":          "bookkeeping: the source receipt that owns the to-do confirmation",
+	"external_route_of":       "bookkeeping: the source version reserved for scoped routing",
 	"triaged_at":              "bookkeeping: Last when it was triaged",
 	"body_of":                 "bookkeeping: Last when a mail's full text was read",
 	"judged_at":               "bookkeeping: Last when model 2 looked at it",
@@ -29,6 +31,7 @@ var listedDrops = map[string]string{
 	"triage_rev":              "bookkeeping: the tier criteria's revision it was sorted under",
 	"rule_of":                 "bookkeeping: Last when the rules gave the tier",
 	"settled_of":              "bookkeeping: the evidence it was filed on as handled elsewhere",
+	"owner_response":          "bookkeeping: the owner's reply or reaction a connector reported, waiting for the settle pass",
 	"replied_of":              "bookkeeping: Last when a state report recorded the owner's reply",
 	"arrived_of":              "bookkeeping: what ArrivedAt stamps",
 	"arrived_at":              "bookkeeping: when it first held Last",
@@ -67,6 +70,7 @@ var listedDrops = map[string]string{
 	"suggestion_attempts[].content_version": "the attempt's item content version snapshot",
 	"suggestion_attempts[].policy_revision": "the attempt's reply-policy revision snapshot",
 	"suggestion_attempts[].reviewed":        "the attempt's independent-review authorization snapshot",
+	"suggestion_attempts[].mentions_set":    "the attempt's send binding: its mentions were fixed at the send, not recomputed",
 	// The processing conversation's bookkeeping (inbox_agent.go: InboxAgent).
 	"agent.pending":                "notes waiting to be told to the processing conversation",
 	"agent.wake":                   "whether those notes start a turn",
@@ -76,6 +80,8 @@ var listedDrops = map[string]string{
 	"agent.interrupted_by_disable": "whether the off transition interrupted unfinished work, for one recovery pass",
 	"agent.deferred_at":            "when a held wake joined the eligibility queue",
 	"agent.wake_slot":              "the processing conversation's reserved slot",
+	"agent.task_match_of":          "#18841: the item's Last the task judge's match answers, so an older match never routes a newer event",
+	"agent.task_match_high":        "#18841: whether that match was an evidenced high-confidence one that may forward",
 	// Deterministic PR/Issue to-do auto-forward bookkeeping (inbox_forward.go: InboxTodoForward).
 	"todo_forward.last": "bookkeeping: the item's Last when deterministic auto-forward last acted",
 	// Each handoff's request bookkeeping (inbox_handling.go: InboxHandoff).
@@ -93,24 +99,42 @@ var listedDrops = map[string]string{
 // listedDropsOpenPRs are paths open PRs add to the item and leave out of the list: listed here so those PRs merge
 // without touching this file. Move an entry to listedDrops when its PR lands; drop it when the PR closes.
 var listedDropsOpenPRs = map[string]string{
-	"tier_was":       "#4512: what the item had before the user moved it, for Undo",
-	"reply_approval": "#9790, #10580, #10587: the overdue reply reminder's receipt",
+	"visibility_content_refs":              "#11902: internal visibility provenance for merged and undone content, not client content",
+	"tier_was":                             "#4512: what the item had before the user moved it, for Undo",
+	"reply_approval":                       "#9790, #10580, #10587: the overdue reply reminder's receipt",
+	"reply_content_sources":                "#11901: internal member-text provenance for reply-policy scope after merge and Undo",
+	"reply_context_truncated":              "#11901: internal incomplete-classification-input marker, not client content",
+	"reply_instruction":                    "#11901: durable owner rewrite provenance, not another client-visible chain entry",
+	"rejected_reply_draft":                 "#11901: rejected on-demand exact-text provenance, not a client draft",
+	"rejected_reply_drafts":                "#11901: every rejected on-demand exact text, not client drafts",
+	"suggestion.on_demand":                 "#11901: distinguishes an on-demand generated draft from owner-authored text",
+	"suggestion.reply_publication_pending": "#11901: internal two-phase durable-publication marker",
+	"suggestion.reply_instruction":         "#11901: binds authorization to the exact instructed generated text",
+	"suggestion.reply_publication_failed":  "#11901: fail-closed unpublished-model-text tombstone, not client content",
 }
 
 // listed() lists every key of a filled item but listedDrops, adds none, and computes the keys it owns (status, now,
-// version, mutes, conversation, the connector's avatar_url). Two items: one open (in a section) and one done.
+// version, mutes, conversation, the connector's avatar_url, the offers). Two items: one open (in a section) and one done.
 func TestListedKeys(t *testing.T) {
 	open := filledInboxItem(t)
 	open.DoneAt, open.MergedInto = nil, "" // open(): in a section, so listed() writes status
 	done := filledInboxItem(t)
 	done.DoneBy = "user" // a known filing, so listed() writes its now key
+	// An open chat reply drafted for a source position the item has since moved past: listed() writes target_stale
+	// (#20076). The filled item's reply is a mail one, which has its own target check and never writes it.
+	stale := filledInboxItem(t)
+	stale.DoneAt, stale.MergedInto = nil, ""
+	stale.Mail, stale.Suggestion.MailTarget = nil, nil
+	stale.Suggestion.Kind, stale.Suggestion.Handback = SuggestReply, false
+	mailReply := []string{"suggestion.target_stale"}
 	for _, c := range []struct {
 		name  string
 		it    *InboxItem
 		drops []string // past listedDrops
 	}{
-		{"open", open, nil},
-		{"done", done, []string{"status"}}, // a done item has no section
+		{"open", open, mailReply},
+		{"done", done, append([]string{"status"}, mailReply...)}, // a done item has no section
+		{"stale_reply", stale, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			all, listed := jsonPaths(t, c.it), jsonPaths(t, c.it.listed())
@@ -155,10 +179,22 @@ func TestListedKeys(t *testing.T) {
 			t.Errorf("listedDrops names %s, which InboxItem no longer has: drop the entry", p)
 		}
 	}
-	for _, key := range []string{"status", "now", "version", "mutes", "conversation", "connector.avatar_url"} {
+	for _, key := range []string{"status", "now", "version", "mutes", "conversation", "connector.avatar_url", "can_reply", "can_draft", "suggestion.actions"} {
 		if !slices.Contains(jsonPaths(t, open.listed()), key) {
 			t.Errorf("listed() does not write %s for the open item", key)
 		}
+	}
+}
+
+func TestInboxVisibilityReview12ListedRedactsVisibilityContentRefs(t *testing.T) {
+	refs := []InboxMergeRef{{ID: "synthetic-private-member", Source: "synthetic-private", Title: "SYNTHETIC-PRIVATE-TITLE"}}
+	it := &InboxItem{ID: "synthetic-survivor", VisibilityContentRefs: refs}
+	listed := it.listed()
+	if listed.VisibilityContentRefs != nil {
+		t.Errorf("listed() exposed visibility content refs: %+v", listed.VisibilityContentRefs)
+	}
+	if len(it.VisibilityContentRefs) != 1 || it.VisibilityContentRefs[0] != refs[0] {
+		t.Errorf("listed() changed the stored item's visibility content refs: %+v", it.VisibilityContentRefs)
 	}
 }
 

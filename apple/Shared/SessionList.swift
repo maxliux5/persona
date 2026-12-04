@@ -67,11 +67,62 @@ nonisolated struct SessionListPage<Row: Decodable & Sendable>: Decodable, Sendab
     var nextCursor: String?
     var revision: String?
     var total: Int?
+    /// Hub aggregates delivered with these rows (`with_counts=1`, `sessions_page_counts`), never a separate read.
+    var counts: SessionListCounts? = nil
+    /// The Agents list's spaces in the hub's order, when asked (`with_space_order=1`, `SpaceOrder.feature`).
+    var spaceOrder: SpaceOrder? = nil
     var isPaged: Bool { revision != nil && hasMore != nil && total != nil }
     enum CodingKeys: String, CodingKey {
-        case sessions, remove, revision, total
-        case hasMore = "has_more", nextCursor = "next_cursor"
+        case sessions, remove, revision, total, counts
+        case hasMore = "has_more", nextCursor = "next_cursor", spaceOrder = "space_order"
     }
+}
+
+nonisolated extension SessionListPage {
+    /// An invalid optional counts object must not discard an otherwise usable page: the model falls back to `counts=1`.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessions = try container.decode([Row].self, forKey: .sessions)
+        remove = try container.decodeIfPresent([String].self, forKey: .remove)
+        hasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore)
+        nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
+        revision = try container.decodeIfPresent(String.self, forKey: .revision)
+        total = try container.decodeIfPresent(Int.self, forKey: .total)
+        counts = try? container.decodeIfPresent(SessionListCounts.self, forKey: .counts)
+        // Nor an invalid order: the list keeps the one it had, and orders its spaces itself until it has one.
+        spaceOrder = (try? container.decodeIfPresent([SpaceOrder.Space].self, forKey: .spaceOrder)).flatMap { $0.map(SpaceOrder.init) }
+    }
+}
+
+/// The Agents list's spaces in the one order every client draws them in, decided by the hub's managers (#19150;
+/// docs/protocol/protocol.md "Space order", the rule in docs/protocol/agent-states.md "Space order"). A space is one
+/// computer's: `id` is its rows' group attribute (`space_id`, else `workspace_id`), "" for its Agents in no space.
+nonisolated struct SpaceOrder: Equatable, Sendable {
+    /// In the hub's hello: a paged list read takes `with_space_order=1` and answers `space_order`.
+    static let feature = "sessions_space_order"
+
+    nonisolated struct Space: Decodable, Hashable, Sendable {
+        var machineID: String
+        var id: String
+        enum CodingKeys: String, CodingKey {
+            case id
+            case machineID = "machine_id"
+        }
+    }
+
+    let spaces: [Space]
+    /// Each space's place, the first when the hub named one twice.
+    private let places: [Space: Int]
+
+    init(_ spaces: [Space]) {
+        self.spaces = spaces
+        places = Dictionary(spaces.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Where the space goes, first to last; nil for one the order does not name (drawn after the named ones).
+    func place(machineID: String, id: String) -> Int? { places[Space(machineID: machineID, id: id)] }
+
+    static func == (a: Self, b: Self) -> Bool { a.spaces == b.spaces }
 }
 
 nonisolated struct SessionListCounts: Decodable, Equatable, Sendable {
@@ -81,6 +132,28 @@ nonisolated struct SessionListCounts: Decodable, Equatable, Sendable {
     var group: [String: Int]
     var state: [String: Int]
     var revision: String
+    var justFinished: Int? = nil
+    var agentIntroducedUnread: Int? = nil
+    enum CodingKeys: String, CodingKey {
+        case total, machine, project, group, state, revision
+        case justFinished = "just_finished"
+        case agentIntroducedUnread = "agent_introduced_unread"
+    }
+}
+
+nonisolated extension SessionListCounts {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        total = try container.decode(Int.self, forKey: .total)
+        machine = try container.decode([String: Int].self, forKey: .machine)
+        project = try container.decode([String: Int].self, forKey: .project)
+        group = try container.decode([String: Int].self, forKey: .group)
+        state = try container.decode([String: Int].self, forKey: .state)
+        revision = try container.decode(String.self, forKey: .revision)
+        // Older hubs omit this additive count; a malformed one does not invalidate the other aggregates.
+        justFinished = try? container.decodeIfPresent(Int.self, forKey: .justFinished)
+        agentIntroducedUnread = try? container.decodeIfPresent(Int.self, forKey: .agentIntroducedUnread)
+    }
 }
 
 extension APIClient {
@@ -96,6 +169,9 @@ extension APIClient {
             parameters = ["summary": "0", "limit": String(SessionListQuery.completePageSize)]
             if query.includeHidden { parameters["include_hidden"] = "1" }
         }
+        if sessionsPageCounts && !query.legacy && cursor == nil { parameters["with_counts"] = "1" }
+        // Every page of the Agents list's own (a complete copy's too): the order is the current one, whatever the page.
+        if sessionsSpaceOrder { parameters["with_space_order"] = "1" }
         if let cursor { parameters["cursor"] = cursor }
         if let since { parameters["since"] = since }
         let data = try await request("GET", "/api/v1/sessions", query: parameters)

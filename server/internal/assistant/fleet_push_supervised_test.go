@@ -39,6 +39,13 @@ type supervisedEnv struct {
 
 func newSupervisedEnv(t *testing.T, background bool) *supervisedEnv {
 	t.Helper()
+	return newSupervisedEnvWith(t, background, nil)
+}
+
+// newSupervisedEnvWith is newSupervisedEnv with optional AgentDirs wired through Options before any session or task
+// background goroutine starts.
+func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs) *supervisedEnv {
+	t.Helper()
 	f := newFakeHub()
 	d := newFleetDevs()
 	d.add("mac", "Mac")
@@ -52,7 +59,14 @@ func newSupervisedEnv(t *testing.T, background bool) *supervisedEnv {
 		e.mu.Unlock()
 		inner(format, args...)
 	}
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: logf, Devices: d})
+	opts := Options{Hub: f, Store: func() Store { return st }, Logf: logf, Devices: d}
+	if agentDirs != nil {
+		opts.AgentDirs = agentDirs
+	}
+	s := New(opts)
+	if agentDirs != nil {
+		agentDirs.bind(s)
+	}
 	e.fleetTest = &fleetTest{t: t, s: s, d: d, f: f, st: st}
 	shortSupervise(t, s)
 	noDirectionsTimers(s)
@@ -137,7 +151,7 @@ func (e *supervisedEnv) finishNow() {
 		gen = tr.gen
 		return true
 	})
-	e.s.notifyFinishedNow("mac", supAgent, gen, e.s.notifyTimings())
+	e.s.notifyFinishedNow("mac", supAgent, gen, e.s.notifyTimings(), supervisionEnd{})
 	// A push and a Feishu card the decision made go out on goroutines of their own (deliver, feishuAgentDone), and
 	// nothing marks one that was never started: give them a moment to land before a check that none did.
 	time.Sleep(100 * time.Millisecond) // sleep-ok: a negative check, no event marks a push or card that was not sent

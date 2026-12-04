@@ -65,12 +65,9 @@ func (p *Pusher) resumeWrites() {
 		}
 	}
 	p.gradingMu.Lock()
-	if p.store != nil && !p.gradingWriting && (p.heldDirty || len(p.sentPending) > 0) {
+	if p.store != nil && !p.gradingWriting && (p.heldDirty || len(p.sentPending) > 0 || len(p.sentOutcomePending) > 0) {
 		p.gradingWriting = true
 		go p.saveIntercepts()
-	}
-	if p.store != nil && !p.gradingLayersWriting && p.gradingLayersDirty {
-		p.startGradingLayersFlushLocked()
 	}
 	p.gradingMu.Unlock()
 	if len(forgets) > 0 {

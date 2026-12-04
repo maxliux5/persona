@@ -5,7 +5,7 @@ import { sessionTitle } from "./format";
 import { sameManager } from "./manager-choice";
 import type { SessionLookup } from "./todos";
 import type { Session } from "./types";
-import { conversationTitle, MAIN_TITLE } from "../views/assistant/conversations";
+import { conversationTitle, MAIN_TITLE } from "./conversations";
 
 export interface EvidenceAuthorContext {
   /** The todo's owning manager; lookups are scoped to this manager so another manager's names never leak across. */
@@ -28,6 +28,7 @@ export interface EvidenceAuthorContext {
 export function evidenceAuthorLabel(by: string | undefined, ctx: EvidenceAuthorContext = {}): string | undefined {
   const raw = by?.trim();
   if (!raw) return undefined;
+  if (raw === "user") return t("criterion-review.acceptance_user");
 
   if (raw.startsWith("supervisor:")) {
     const id = raw.slice("supervisor:".length).trim();

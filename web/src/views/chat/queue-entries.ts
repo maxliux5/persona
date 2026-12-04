@@ -15,17 +15,33 @@ export interface QueueCandidate extends QueueEntry {
 
 function content(raw: string, images = 0) {
   const { text, photos, files, contexts } = parseQueued(raw, images);
+  const norm = text.replace(/\s+/g, " ").trim();
   return {
-    words: JSON.stringify([text.replace(/\s+/g, " ").trim(), files.map(({ kind, path }) => [kind, path]), contexts]),
+    text: norm,
+    words: JSON.stringify([norm, files.map(({ kind, path }) => [kind, path]), contexts]),
     photos: photos.length + images,
   };
 }
 
-function matches(raw: string, local: QueueCandidate): boolean {
+function previewPrefix(text: string): string | undefined {
+  const m = text.match(/^(.*?)(?:\.{3}|…)$/);
+  const base = m?.[1]?.trim();
+  return base && base.length >= 4 ? base : undefined;
+}
+
+export function matchesQueuedEntry(raw: string, local: Pick<QueueEntry, "raw" | "images">): boolean {
   const sent = content(local.raw, local.images?.length);
   const queued = content(raw);
-  if (!local.raw.trim() && !queued.photos) return false;
-  return sent.words === queued.words && (!queued.photos || sent.photos === queued.photos);
+  if (!sent.text && !queued.photos) return false;
+  if (queued.photos && sent.photos !== queued.photos) return false;
+  if (sent.words === queued.words) return true;
+  // An agy TUI screen preview may truncate a longer queued prompt with "..." or "…".
+  const prefix = previewPrefix(queued.text);
+  return Boolean(prefix && sent.text.toLowerCase().startsWith(prefix.toLowerCase()));
+}
+
+function matches(raw: string, local: QueueCandidate): boolean {
+  return matchesQueuedEntry(raw, local);
 }
 
 interface QueueEdit {
@@ -35,6 +51,7 @@ interface QueueEdit {
 
 export interface QueueSnapshot {
   source?: string[];
+  pending?: QueueCandidate[];
   own: number;
   rows: QueueEntry[];
   next: number;
@@ -50,7 +67,8 @@ function matchesRows(raw: string[], rows: QueueEntry[]): boolean {
  *  can accept a local send, and it accepts at most one. Keep the local key and photos until that row leaves. */
 function reconcile(previous: QueueSnapshot, source: string[] | undefined, own: number, pending: QueueCandidate[]): QueueSnapshot {
   const rawRows = (source ?? []).slice(0, own);
-  const candidates = pending.filter((p) => p.before);
+  const owned = new Set(previous.rows.filter((r) => !r.id.startsWith("server:")).map((r) => r.id));
+  const candidates = pending.filter((p) => p.before && !owned.has(p.id));
   const edit = previous.edit;
   // When our edit is reflected in the push, prefer the exact retained occurrences over the wire's identical strings.
   const unchanged = edit && matchesRows(rawRows, edit.before);
@@ -58,12 +76,17 @@ function reconcile(previous: QueueSnapshot, source: string[] | undefined, own: n
   const available = (applied ? edit.kept : previous.rows).slice();
   const accepted: string[] = [];
   let next = previous.next;
-  const rows = rawRows.map((raw) => {
+  const rows = rawRows.map((raw, index) => {
     const old = available.findIndex((r) => r.raw === raw);
-    if (old !== -1) return available.splice(old, 1)[0];
-    const match = candidates.findIndex((p) => p.raw === raw && (raw || p.images?.length));
-    const i = match !== -1 ? match : candidates.findIndex((p) => matches(raw, p));
-    if (i === -1) return { id: `server:${next++}`, raw };
+    const retained = old !== -1 ? available.splice(old, 1)[0] : undefined;
+    if (retained && !retained.id.startsWith("server:")) return retained;
+    // A push may precede the POST callback that supplies `before`. Revisit server rows, but never claim an
+    // occurrence already present at dispatch (including an older message with exactly the same quote cards).
+    const occurrence = rawRows.slice(0, index + 1).filter((text) => text === raw).length;
+    const eligible = (p: QueueCandidate) => occurrence > p.before!.filter((text) => text === raw).length;
+    const match = candidates.findIndex((p) => eligible(p) && p.raw === raw && (raw || p.images?.length));
+    const i = match !== -1 ? match : candidates.findIndex((p) => eligible(p) && matches(raw, p));
+    if (i === -1) return retained ?? { id: `server:${next++}`, raw };
     const [local] = candidates.splice(i, 1);
     accepted.push(local.id);
     return { id: local.id, raw, images: local.images };
@@ -83,8 +106,8 @@ export function useQueueEntries(session: Session, pending: QueueCandidate[], mem
   const count = source?.length ?? 0;
   const own = count - Math.min(Math.max(session.queued_relayed ?? 0, 0), count);
   let snapshot = previous;
-  if (source !== previous.source || own !== previous.own) {
-    snapshot = reconcile(previous, source, own, pending);
+  if (source !== previous.source || own !== previous.own || (pending !== previous.pending && (pending.length > 0 || (previous.pending?.length ?? 0) > 0))) {
+    snapshot = { ...reconcile(previous, source, own, pending), pending };
     setPrevious(snapshot);
   }
   const { rows, accepted } = snapshot;

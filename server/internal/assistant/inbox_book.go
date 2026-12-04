@@ -1,12 +1,14 @@
 package assistant
 
 import (
+	"cmp"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -23,6 +25,7 @@ type inboxBook struct {
 	saving                sync.Mutex              // snapshots and writes in the same order
 	needsYouMu            sync.Mutex              // guards needsYou
 	needsYou              inboxTeller             // the "Needs you" count's teller (tellInboxNeedsYou)
+	scopes                inboxScopeCache         // the extensions' scopes and what each covers, as last read (inbox_scope.go)
 	mark                  map[string]uint64       // bumped on each user parent/done mutation of an id, under mu: a rollback's identity check
 	filing                map[string]*inboxFiling // pending filing ownership, independent of an unrelated parent change
 	epoch                 string                  // the hub's run and its last round applied (InboxRound.Epoch, Seq), under running
@@ -34,11 +37,13 @@ type inboxBook struct {
 	passHook              func()         // tests: runs as each pass starts
 	waitHook              func()         // tests: replaces the poll sleep while suggestFrom waits for startup
 	workbenchDraftHook    func()         // tests: runs after Workbench generation and before its card item is reloaded
-	onDemandDraftSaveHook func()         // tests: runs at the on-demand draft publication boundary
+	onDemandDraftSaveHook func()         // tests: runs after an on-demand draft save attempt, before its failure tombstone
 	translating           sync.Mutex     // one translation pass at a time (inbox_translate.go)
 	replies               sync.Map       // item id -> *inboxReply: replies to one item, one at a time (inbox_triage.go)
 	handingOff            sync.Map       // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
+	botHandoff            sync.Mutex     // one pass forwarding explicit owner bot mentions to the main conversation
 	telling               sync.Map       // item id -> *sync.Mutex: deliveries to one item's conversation, one at a time (deliverNotes)
+	watchWakes            sync.Map       // session id -> externalWatchWakeMark: active same-chat external watch wake (inbox_external_watch.go)
 	snapshots             inboxSnapshots // the lists answered with a cursor, for GET /api/v1/inbox?since (inbox_delta.go)
 	mutes                 []InboxMute
 	mutesMu               sync.Mutex // one read-change-save of the kept mutes at a time
@@ -101,6 +106,11 @@ type inboxBook struct {
 
 	listMemo inboxListMemo // each listed item's JSON for GET /api/v1/inbox, under mu (inbox_list_memo.go)
 
+	// Scoped routing receives source arrivals under mu and wakes the outbox worker after persistence.
+	externalCapture bool
+	externalTriage  externalInboxTriager
+	externalWake    chan struct{}
+
 	// Deterministic PR/Issue to-do auto-forwarding state (inbox_forward.go).
 	forwarding      sync.Mutex
 	forwardAgain    atomic.Bool
@@ -124,6 +134,7 @@ type inboxVia struct {
 func (b *inboxBook) init() {
 	b.once.Do(func() {
 		b.items = map[string]*InboxItem{}
+		b.externalWake = make(chan struct{}, 1)
 		b.extensions, b.builtin, b.kinds, b.names = map[string]bool{}, map[string]bool{}, map[string]string{}, map[string]string{}
 		b.vias = map[string]inboxVia{}
 		b.retriaged, b.settleAsked, b.settleSeen = map[string]bool{}, map[string]time.Time{}, map[string]string{}
@@ -305,9 +316,10 @@ func (b *inboxBook) has(id string) bool {
 }
 
 // add keeps an item a collection starts (from: the source it came from), under b.mu. A plugin connector's, while a
-// round runs, goes to the round's batch and enters the list once triaged (admitInbox); any other straight in.
+// normal round runs, goes to the round's batch and enters the list once triaged (admitInbox).
+// Explicit recovery saves its selected items first so the scoped triage and handoff can find them.
 func (b *inboxBook) add(from string, it *InboxItem) {
-	if b.batch == nil || !b.fromExtension(from) {
+	if b.batch == nil || b.batch.only != nil || !b.fromExtension(from) {
 		b.items[it.ID] = it
 		return
 	}
@@ -322,4 +334,34 @@ func (b *inboxBook) readSource(id, name string) {
 	if b.batch != nil {
 		b.batch.read[id] = name
 	}
+}
+
+// inboxChatTitle returns the best known display title for a Lark chat feed from Inbox items, or "".
+func (s *Service) inboxChatTitle(feed string) string {
+	if feed == "" {
+		return ""
+	}
+	ib := &s.inbox
+	ib.mu.Lock()
+	defer ib.mu.Unlock()
+	for _, it := range ib.items {
+		if it == nil {
+			continue
+		}
+		if it.Lark != nil && it.Lark.FeedID == feed {
+			if title := clip(oneLine(cmp.Or(it.Where, it.Title)), 60); title != "" {
+				return title
+			}
+		}
+		if it.Connector != nil {
+			for _, tag := range it.Connector.Tags {
+				if tag.Key == connector.TagChat && tag.Value == feed {
+					if title := clip(oneLine(cmp.Or(it.Where, it.Title)), 60); title != "" {
+						return title
+					}
+				}
+			}
+		}
+	}
+	return ""
 }

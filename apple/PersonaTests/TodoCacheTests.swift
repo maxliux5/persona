@@ -223,6 +223,27 @@ struct TodoCacheTests {
         #expect(pushes == 2)
     }
 
+    @Test func rawListCacheWaitsBetweenWritesAndFlushesTheLatestList() async throws {
+        var writes: [[TodoItem]] = []
+        let store = TodoStore(cachedTodos: [], cacheWriter: { writes.append($0) }, hubListChanged: {})
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/todos", json: #"{"todos":[{"id":"one","title":"First","spaces":[]}]}"#)
+        await store.refresh(api: hub.client)
+        store.flushCache()
+        #expect(writes.map { $0.map(\.title) } == [["First"]])
+
+        for title in ["Middle", "Latest", "Latest"] {
+            hub.on("GET", "/api/v1/todos", json: #"{"todos":[{"id":"one","title":"\#(title)","spaces":[]}]}"#)
+            await store.refresh(api: hub.client)
+        }
+        #expect(store.todos.map(\.title) == ["Latest"])
+        try await Task.sleep(for: .milliseconds(2200))
+        #expect(writes.count == 1, "the short debounce must not write between flushes")
+        store.flushCache()
+        store.flushCache()
+        #expect(writes.map { $0.map(\.title) } == [["First"], ["Latest"]])
+    }
+
     @Test func forgetDiscardsAnOldResponseWithoutPersistingIt() async throws {
         var writes: [[TodoItem]] = []
         var pushes = 0
@@ -237,9 +258,7 @@ struct TodoCacheTests {
         #expect(store.todos.isEmpty && store.byID.isEmpty)
         #expect(store.error == nil && store.isSupported && !store.spacesSupported && !store.loading)
         #expect(pushes == 0)
-        // Observe the real debounce through an in-memory writer, never the application cache file.
-        for _ in 0..<150 where writes.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
-        #expect(writes == [[]]) // Only forget's empty snapshot, never the old response.
+        #expect(writes == [[]]) // Forget flushes its empty snapshot, never the late response.
         hub.on("GET", "/api/v1/todos", json: #"{"todos":[{"id":"new","title":"New","spaces":[]}]}"#)
         await store.reload(api: hub.client).value
         #expect(store.byID.keys.sorted() == ["new"])
@@ -656,7 +675,7 @@ struct TodoCacheTests {
     /// Views and counts come with the list, apart from its rows, and a 304 applies the ones read with the tag again.
     @Test func viewsAndCountsSurviveAListThatDidNotChange() async throws {
         let view = TodoSummary(phase: TodoPhase.working, section: TodoListSection.working, reason: TodoReason.agentRunning, rank: 0)
-        let counts = TodoCounts(open: 1, needsYou: 0, inProgress: 1, sections: [TodoListSection.working: 1])
+        let counts = TodoCounts(open: 1, needsYou: 0, inProgress: 1, sections: TodoCountsSections(working: 1))
         var answers = [TodosPage(list: [TodoItem(id: "a", title: "A")], views: ["a": view], counts: counts, etag: "t1"),
                        TodosPage(list: nil, etag: "t1")]
         let store = TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {}, read: { _, _ in answers.removeFirst() },

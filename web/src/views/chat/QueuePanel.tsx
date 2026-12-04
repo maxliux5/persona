@@ -15,18 +15,24 @@ import { COMPOSER_INPUT } from "../../lib/dock-focus";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { api, errorText, fileDownloadURL, fileThumbURL, sessionPath } from "../../lib/api";
 import { agentLabel } from "../../lib/mentions";
-import { useMessageFeedback } from "../../lib/message-send";
+import { useMessageFeedback, type SendFeedback } from "../../lib/message-send";
 import { inSendOrder, outboxKey } from "../../lib/outbox";
-import { keepAllBut, moved, movedTo, parseQueued, queuedMarks } from "../../lib/queue";
+import { keepAllBut, moved, movedTo, parseQueued, queuedMarks, type QueuedParts } from "../../lib/queue";
 import { relayedFrom } from "../../lib/queue-relayed";
 import { useStore } from "../../lib/store";
-import type { Session } from "../../lib/types";
+import type { BackgroundTask, Session } from "../../lib/types";
 import { hasFinePointer } from "../../lib/viewport";
 import { Collapse, cx, Spinner, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { t } from "../../i18n";
+import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector } from "./QueueBackgroundWait";
 import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "./queue-entries";
 import { restoreQueued, type QueuedImage } from "./queue-restore";
+
+export interface QueueEditResult {
+  queue?: string[];
+  images?: QueuedImage[][];
+}
 
 export interface QueuePanelProps {
   session: Session;
@@ -42,6 +48,32 @@ export interface QueuePanelProps {
   /** A phone on its side: one line, "N queued", in the line of the run's status (outside the composer), that opens the
    *  same rows under it. */
   compact?: boolean;
+  /** Controlled queue update handler (`keep` indexes into the own queue), replacing default `inSendOrder` + `api(".../queue")`. */
+  onEditQueue?: (keep: number[]) => Promise<QueueEditResult | void> | QueueEditResult | void;
+  /** Controlled Send now handler, replacing default `api(".../queue/send-now")`. */
+  onSendNow?: () => Promise<void> | void;
+  /** Controlled draft restoration handler when Edit pulls a message back, replacing default `restoreQueued`. */
+  onRestoreQueued?: (draftKey: string, session: Session, parts: QueuedParts, images: QueuedImage[]) => Promise<void> | void;
+  /** Controlled notification handler replacing default `toast`. */
+  onNotify?: (message: string, tone?: "ok" | "error") => void;
+  /** Controlled photo thumbnail URL resolver replacing default `fileThumbURL`. */
+  resolveThumbURL?: (path: string, size: number) => string;
+  /** Controlled inline photo download URL resolver replacing default `fileDownloadURL`. */
+  resolveDownloadURL?: (path: string, options: { inline?: boolean }) => string;
+  /** Controlled per-message transport feedback resolver replacing default `useMessageFeedback`. */
+  getSendFeedback?: (id: string) => SendFeedback | undefined;
+  /** Explicit offline connection state replacing default `useStore((s) => s.conn === "offline")`. */
+  offline?: boolean;
+  /** Running shell/monitor background tasks still holding an open turn after the reply was written (#21108). */
+  waitTasks?: BackgroundTask[];
+  /** Interrupt the foreground turn / stop waiting on the active background tasks. */
+  onStopWait?: () => Promise<void> | void;
+  /** True while a foreground/wait stop request is in flight. */
+  stoppingWait?: boolean;
+  /** Opens a background task's output detail in the side panel. */
+  onOpenBackgroundTask?: (task: BackgroundTask) => void;
+  /** Controlled clipboard copy handler for background task commands. */
+  onCopyCommand?: (command: string) => void | Promise<void>;
 }
 
 /** cindy's: four rows or fewer show in full; past that the first three and "N more". */
@@ -51,8 +83,8 @@ const FOLDED_ROWS = 3;
 const MAX_PHOTO_THUMBS = 3;
 /** Thumbnail request size in px (crisp on 2x-3x displays for a 28 px tile). */
 const PHOTO_THUMB_SIZE = 96;
-/** How long a reorder keeps its order on screen after the hub said yes, waiting for the push that shows it. */
-const HOLD_MS = 1500;
+/** How long a queue change keeps its optimistic view on screen after the hub said yes, waiting for the push that shows it. */
+const HOLD_MS = 4000;
 /** How long a keyboard reorder's handle takes the focus back when its row is drawn again (the agent re-queues them). */
 const REFOCUS_MS = 5000;
 
@@ -73,7 +105,56 @@ function relayNote(noWake: boolean) {
   return t(noWake ? "chat-queuepanel.relayed_note_no_wake" : "chat-queuepanel.relayed_note");
 }
 
-export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], optimistic: local = [], memory, onAccepted, cancelQueued, compact }: QueuePanelProps) {
+export function QueuePanel(props: QueuePanelProps) {
+  const sessionKey = JSON.stringify([props.session.machine_id, props.session.session_id, props.draftKey]);
+  const prevSessionKey = useRef(sessionKey);
+  const sessionGen = useRef(0);
+  if (prevSessionKey.current !== sessionKey) {
+    prevSessionKey.current = sessionKey;
+    sessionGen.current += 1;
+  }
+  return <QueuePanelBody key={sessionKey} {...props} sessionGen={sessionGen} />;
+}
+
+interface RunContext {
+  /** True while this exact QueuePanelBody instance is mounted and owns the active request token. */
+  isMountedRun: () => boolean;
+  /** True while the enclosing QueuePanel has not switched to another session (remains true on same-session queue-clear unmount). */
+  isSameSession: () => boolean;
+  /** Emits a notification through the action's captured handler only when the panel has not switched sessions. */
+  notifyIfSameSession: (message: string, tone?: "ok" | "error") => void;
+}
+
+type QueueEditOutcome =
+  | { sent: true; result: QueueEditResult | undefined }
+  | { sent: false };
+
+function QueuePanelBody({
+  session,
+  draftKey,
+  canEdit,
+  persona,
+  pending = [],
+  optimistic: local = [],
+  memory,
+  onAccepted,
+  cancelQueued,
+  compact,
+  onEditQueue,
+  onSendNow,
+  onRestoreQueued,
+  onNotify,
+  resolveThumbURL,
+  resolveDownloadURL,
+  getSendFeedback,
+  offline,
+  waitTasks,
+  onStopWait,
+  stoppingWait,
+  onOpenBackgroundTask,
+  onCopyCommand,
+  sessionGen,
+}: QueuePanelProps & { sessionGen: RefObject<number> }) {
   const queued = useMemo(() => session.queued ?? [], [session.queued]);
   const { rows: confirmed, accepted, planEdit } = useQueueEntries(session, pending, memory, onAccepted);
   const optimistic = local.filter((p) => !accepted.includes(p.id));
@@ -82,25 +163,36 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
   const agent = persona ?? agentLabel(session);
   const runtimeSource = session.source_kind === "runtime";
   const runtime = persona === undefined && runtimeSource;
-  const editable = canEdit && (session.capabilities?.queue_edit ?? !runtime);
-  // a Claude takes queued messages at its next step, and can be given them now (#6088); so does a Persona chat's (#4342)
-  const takesNow = canEdit && (session.capabilities?.queue_send_now ?? (!runtime && (session.agent === "claude" || (persona !== undefined && own > 0))));
-  const path = sessionPath(session.machine_id, session.session_id);
+  const editable = canEdit && (session.capabilities?.queue_edit ?? (!runtime && session.agent !== "agy"));
+  // a Claude or agy takes queued messages at its next step, and can be given them now (#6088, #14871); so can a
+  // pane-driven Codex with a live app-server route (#21867); so does a Persona chat's (#4342). An explicit
+  // queue_send_now:false (external Codex owner, Codex Desktop) overrides this fallback.
+  const takesNow = canEdit && (session.capabilities?.queue_send_now ?? (!runtime && (session.agent === "claude" || session.agent === "agy" || session.agent === "codex" || (persona !== undefined && own > 0))));
   const listId = useId();
   const explainId = useId();
+  const inspectorId = useId();
   const region = useRef<HTMLDivElement>(null);
+  const composerEl = useRef<HTMLElement | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const rowEls = useRef(new Map<string, HTMLElement>());
   const handles = useRef(new Map<string, HTMLButtonElement>());
+  const waitToggleRef = useRef<HTMLButtonElement>(null);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [withdraw, setWithdraw] = useState<{ id: string; del: boolean } | null>(null);
-  const inFlight = useRef(false);
+  const mounted = useRef(true);
+  const nextToken = useRef(0);
+  const inFlight = useRef<number | null>(null);
+  const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionRef = useRef({ mid: session.machine_id, sid: session.session_id, draftKey });
+  sessionRef.current = { mid: session.machine_id, sid: session.session_id, draftKey };
   const [expanded, setExpanded] = useState(false);
   // relayed messages from other conversations are one collapsed line until the owner asks to inspect them (#6394)
   const [relayedOpen, setRelayedOpen] = useState(false);
   // compact: the rows under its one line, opened
   const [open, setOpen] = useState(false);
+  // inline background task inspector drawer (#21108), collapsed by default
+  const [waitOpen, setWaitOpen] = useState(false);
   const [drag, setDrag] = useState<Drag | null>(null);
   // the drag as the window's pointer listeners see it, and how to stop them (the row moves in the page as it is
   // dragged down, which would take a pointer capture away from its handle)
@@ -118,7 +210,7 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
       return { ...(confirmed[i] ?? { raw, id: `${nth}:${raw}` }), i, own: i < own };
     });
   }, [queued, own, confirmed]);
-  const queueKey = queued.join("\u0000");
+  const queueKey = `${own}\u0000${queued.join("\u0000")}`;
   const holdOrder = held && held.queue === queueKey ? held.order : null;
   const locked = busy !== null || withdraw !== null || holdOrder !== null || drag !== null;
 
@@ -129,12 +221,17 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
   const relayedRows = useMemo(() => rows.slice(own).map((row) => ({ row, source: relayedFrom(row.raw) })), [rows, own]);
   const noWakeCount = relayedRows.filter(({ source }) => source?.noWake).length;
   const mixedRelays = noWakeCount > 0 && noWakeCount < relayedRows.length;
-  const shown = [...order.map((i) => ownRows[i]), ...optimistic.map((p): Row => ({ ...p, i: -1, own: true }))];
+  const visibleOptimistic = withdraw?.del ? optimistic.filter((p) => p.id !== withdraw.id) : optimistic;
+  const shown = [...order.map((i) => ownRows[i]), ...visibleOptimistic.map((p): Row => ({ ...p, i: -1, own: true }))];
   const folds = shown.length > FOLD_OVER;
   const visible = folds && !expanded ? shown.slice(0, FOLDED_ROWS) : shown;
   const current = useRef(ownRows);
-  useLayoutEffect(() => { current.current = ownRows; }, [ownRows]);
-  const newest = optimistic.at(-1)?.id;
+  useLayoutEffect(() => {
+    current.current = ownRows;
+    const box = region.current?.closest("[data-composer-top]")?.parentElement;
+    if (box) composerEl.current = box;
+  }, [ownRows]);
+  const newest = visibleOptimistic.at(-1)?.id;
   useLayoutEffect(() => {
     if (!newest || compact) return;
     if (folds) setExpanded(true);
@@ -155,31 +252,77 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
   useEffect(() => {
     dragging.current?.stop();
   }, [queueKey]);
-  useEffect(() => () => dragging.current?.stop(), []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      inFlight.current = null;
+      if (holdTimer.current !== null) {
+        clearTimeout(holdTimer.current);
+        holdTimer.current = null;
+      }
+      dragging.current?.stop();
+    };
+  }, []);
 
-  const run = async (id: string, work: () => Promise<void>): Promise<boolean> => {
-    if (inFlight.current) return false;
-    inFlight.current = true;
+  const run = async (id: string, work: (ctx: RunContext) => Promise<boolean | void>): Promise<boolean> => {
+    if (inFlight.current !== null) return false;
+    const token = ++nextToken.current;
+    const targetGen = sessionGen.current;
+    const targetMid = session.machine_id;
+    const targetSid = session.session_id;
+    const targetDraftKey = draftKey;
+    const targetNotify = onNotify;
+    const isSameSession = () => sessionGen.current === targetGen;
+    const isMountedRun = () =>
+      mounted.current &&
+      isSameSession() &&
+      sessionRef.current.mid === targetMid &&
+      sessionRef.current.sid === targetSid &&
+      sessionRef.current.draftKey === targetDraftKey &&
+      inFlight.current === token;
+    const notifyIfSameSession = (message: string, tone?: "ok" | "error") => {
+      if (!isSameSession()) return;
+      if (targetNotify) targetNotify(message, tone);
+      else toast(message, tone);
+    };
+    inFlight.current = token;
     setBusy(id);
     try {
-      await work();
-      return true;
+      const outcome = await work({ isMountedRun, isSameSession, notifyIfSameSession });
+      if (!isMountedRun()) return false;
+      return outcome !== false;
     } catch (e) {
-      toast(t("chat-queuepanel.failed", { error: errorText(e) }), "error");
+      notifyIfSameSession(t("chat-queuepanel.failed", { error: errorText(e) }), "error");
       return false;
     } finally {
-      inFlight.current = false;
-      setBusy(null);
+      if (inFlight.current === token) {
+        inFlight.current = null;
+        if (mounted.current) setBusy(null);
+      }
     }
   };
   // back to the box below once the row is gone (a precise pointer only: a touch screen would raise its keyboard)
   const toBox = (always: boolean) => {
+    if (!mounted.current) return;
     const at = document.activeElement;
     if (!hasFinePointer() || !(always || !at || at === document.body || region.current?.contains(at))) return;
-    region.current?.closest("[data-composer-top]")?.parentElement?.querySelector<HTMLTextAreaElement>(COMPOSER_INPUT)?.focus({ preventScroll: true });
+    const box = region.current?.closest("[data-composer-top]")?.parentElement ?? composerEl.current;
+    box?.querySelector<HTMLElement>(COMPOSER_INPUT)?.focus({ preventScroll: true });
   };
-  const editQueue = (keep: number[]) =>
-    inSendOrder(outboxKey(session.machine_id, session.session_id), async () => {
+  const holdFor = (mine: { order: number[]; queue: string }) => {
+    if (holdTimer.current !== null) clearTimeout(holdTimer.current);
+    holdTimer.current = setTimeout(() => {
+      holdTimer.current = null;
+      if (mounted.current) setHeld((h) => (h === mine ? null : h));
+    }, HOLD_MS);
+  };
+  const editQueue = (keep: number[], isMountedRun: () => boolean): Promise<QueueEditOutcome> => {
+    const targetMid = session.machine_id;
+    const targetSid = session.session_id;
+    const targetEdit = onEditQueue;
+    const execute = async (): Promise<QueueEditOutcome> => {
+      if (!isMountedRun()) return { sent: false };
       // A send whose queue row arrived before its HTTP reply can still hold the turn. Recheck indexes when the
       // edit starts, and keep later sends behind it so the keep list cannot drop one of them.
       if (current.current.length !== own || ownRows.some((r, i) => r.id !== current.current[i].id)) {
@@ -188,13 +331,21 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
       const finish = planEdit(keep);
       let matched = false;
       try {
-        const r = await api<{ queue?: string[]; images?: QueuedImage[][] }>(`${path}/queue`, { method: "POST", json: { keep } });
-        matched = r.queue?.length === own && r.queue.every((raw, i) => raw === ownRows[i].raw);
-        return r;
+        const result = targetEdit
+          ? ((await targetEdit(keep)) ?? undefined)
+          : await api<QueueEditResult>(`${sessionPath(targetMid, targetSid)}/queue`, { method: "POST", json: { keep } });
+        // Return the accepted edit result even if a queue-emptying push unmounted QueuePanel before HTTP resolved.
+        matched = result?.queue !== undefined
+          ? result.queue.length === own && result.queue.every((raw, i) => raw === ownRows[i].raw)
+          : Boolean(targetEdit);
+        return { sent: true, result };
       } finally {
-        finish(matched);
+        if (mounted.current) finish(matched);
       }
-    });
+    };
+    if (targetEdit) return execute();
+    return inSendOrder(outboxKey(targetMid, targetSid), execute);
+  };
   const act = (row: Row, del: boolean) => {
     const local = row.i < 0;
     if (local && !cancelQueued?.(row.id)) {
@@ -202,13 +353,52 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
       setWithdraw({ id: row.id, del });
       return;
     }
-    void run(row.id, async () => {
-      const r = local ? undefined : await editQueue(keepAllBut(own, row.i));
-      const raw = local ? row.raw : r?.queue?.[row.i];
-      const images = (local ? row.images : r?.images?.[row.i]) ?? [];
-      toast(del ? t("chat-queuepanel.deleted") : t("chat-queuepanel.pulled_back"), "ok");
-      if (!del && raw !== undefined) await restoreQueued(draftKey, session, parseQueued(raw, images.length), images);
-    }).then((ok) => ok && toBox(!del));
+    if (!local && inFlight.current !== null) return;
+    // Snapshot the target session, draft key, row, and handlers when the action starts so pull-back
+    // restoration still writes back to the originating draft after queue-clear unmount and never writes to a newer session.
+    const targetSession = session;
+    const targetDraftKey = draftKey;
+    const targetRestore = onRestoreQueued;
+    const targetEdit = onEditQueue;
+    const targetIndex = row.i;
+    const targetRaw = row.raw;
+    const targetImages = row.images;
+    const keep = !local ? keepAllBut(own, targetIndex) : null;
+    const mine = keep ? { order: keep, queue: queueKey } : null;
+    if (del && mine) setHeld(mine);
+    void run(row.id, async (ctx) => {
+      let r: QueueEditResult | undefined;
+      if (!local && keep) {
+        const edited = await editQueue(keep, ctx.isMountedRun);
+        if (!edited.sent) return false;
+        r = edited.result;
+        if (!del && mine && ctx.isMountedRun()) {
+          setHeld(mine);
+          holdFor(mine);
+        }
+      }
+      const raw = local
+        ? targetRaw
+        : r?.queue !== undefined
+          ? r.queue[targetIndex]
+          : (targetEdit ? targetRaw : undefined);
+      const images = (local
+        ? targetImages
+        : r?.images?.[targetIndex] ?? (targetEdit && r?.queue === undefined ? targetImages : undefined)) ?? [];
+      ctx.notifyIfSameSession(del ? t("chat-queuepanel.deleted") : t("chat-queuepanel.pulled_back"), "ok");
+      if (!del && raw !== undefined) {
+        const parsed = parseQueued(raw, images.length);
+        if (targetRestore) await targetRestore(targetDraftKey, targetSession, parsed, images);
+        else await restoreQueued(targetDraftKey, targetSession, parsed, images);
+      }
+      return ctx.isMountedRun();
+    }).then((ok) => {
+      if (mounted.current && mine && del) {
+        if (ok) holdFor(mine);
+        else setHeld((h) => (h === mine ? null : h));
+      }
+      if (ok) toBox(!del);
+    });
   };
   useEffect(() => {
     if (!withdraw || optimistic.length > 0) return;
@@ -220,18 +410,38 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
     if (!keep) return;
     const mine = { order: keep, queue: queueKey };
     setHeld(mine);
-    void run(id, async () => { await editQueue(keep); }).then((ok) => {
-      if (!ok || keep.every((i, at) => ownRows[i].raw === ownRows[at].raw)) setHeld(null);
-      else setTimeout(() => setHeld((h) => (h === mine ? null : h)), HOLD_MS);
+    void run(id, async (ctx) => {
+      const edited = await editQueue(keep, ctx.isMountedRun);
+      return edited.sent && ctx.isMountedRun();
+    }).then((ok) => {
+      if (!mounted.current) return;
+      if (!ok || keep.every((i, at) => ownRows[i].raw === ownRows[at].raw)) {
+        setHeld((h) => (h === mine ? null : h));
+      } else {
+        holdFor(mine);
+      }
     });
   };
   // at one press, with no dialog: it loses nothing (the messages go now rather than at the next step), and Stop, which
   // cuts the whole turn, and Delete beside it act at one press too (DESIGN_SYSTEM.md 4.4)
-  const sendNow = (row: Row) =>
-    void run(row.id, async () => {
-      await api(`${path}/queue/send-now`, { method: "POST", json: {} });
-      toast(t("chat-queuepanel.sent_now", { agent }), "ok");
+  const sendNow = (row: Row) => {
+    if (inFlight.current !== null) return;
+    const targetMid = session.machine_id;
+    const targetSid = session.session_id;
+    const targetSendNow = onSendNow;
+    const targetAgent = agent;
+    const mine = { order: runtimeSource ? identity.slice(1) : [], queue: queueKey };
+    void run(row.id, async (ctx) => {
+      if (targetSendNow) await targetSendNow();
+      else await api(`${sessionPath(targetMid, targetSid)}/queue/send-now`, { method: "POST", json: {} });
+      if (ctx.isMountedRun()) {
+        setHeld(mine);
+        holdFor(mine);
+      }
+      ctx.notifyIfSameSession(t("chat-queuepanel.sent_now", { agent: targetAgent }), "ok");
+      return ctx.isMountedRun();
     }).then((ok) => ok && toBox(false));
+  };
   // what the dialog used to say, now the button's tooltip and description
   const sendNowTip = t(runtimeSource ? "chat-queuepanel.send_now_tip_runtime" : "chat-queuepanel.send_now_tip", { agent });
   const explain = t(runtimeSource ? "chat-queuepanel.send_now_body_runtime" :
@@ -286,8 +496,19 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
     setDrag(dragging.current.drag);
   };
 
+  const activeWaitTasks = waitTasks ?? [];
+  const hasWait = activeWaitTasks.length > 0;
+  useEffect(() => {
+    if (!hasWait) setWaitOpen(false);
+  }, [hasWait]);
+
   const total = queued.length + optimistic.length;
-  if (!total) return null;
+  const shownTotal = shown.length + relayedRows.length;
+  const hasQueue = total > 0 && shownTotal > 0;
+  useEffect(() => {
+    if (shownTotal === 0) setOpen(false);
+  }, [shownTotal]);
+  if (!hasQueue && !hasWait) return null;
   const hidden = shown.length - visible.length;
   const rowFor = (row: Row, pos: number) => (
     <QueueRow
@@ -299,13 +520,23 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
       cwd={session.cwd}
       editable={editable}
       movable={editable && own > 1 && row.i >= 0}
-      takesNow={takesNow && row.i >= 0}
+      // A default /t Codex keeps the row optimistic until the session push
+      // projects session.queued; the POST has already answered {queued:true}
+      // and the app-server holds the entry (#21867 real-UI round 4). Let that
+      // Codex optimistic row offer Send now too; the node resolves the first
+      // queue entry itself when the click carries no projected text. Other
+      // agents keep the confirmed-row-only behaviour.
+      takesNow={takesNow && (row.i >= 0 || session.agent === "codex")}
       sendNowTip={sendNowTip}
       explain={explain}
       explainId={explainId}
       busy={busy === row.id || withdraw?.id === row.id}
       locked={locked || (row.i >= 0 && optimistic.length > 0)}
       dragging={drag?.id === row.id}
+      resolveThumbURL={resolveThumbURL}
+      resolveDownloadURL={resolveDownloadURL}
+      getSendFeedback={getSendFeedback}
+      offline={offline}
       rowRef={(el) => {
         if (el) rowEls.current.set(row.id, el);
         else rowEls.current.delete(row.id);
@@ -325,7 +556,7 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
   // Its hairline only parts it from the owner's rows above: with none of those it is the card's first thing, and a line
   // over it (and the empty list's padding) would stand alone at the card's top.
   const relayedLine = relayedRows.length > 0 && (
-    <div data-queue-relayed-group className={cx(shown.length > 0 && "border-t border-line")}>
+    <div data-queue-relayed-group className={cx((shown.length > 0 || hasWait) && "border-t border-line")}>
       <button
         type="button"
         aria-expanded={relayedOpen}
@@ -346,22 +577,83 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
       {relayedOpen && (
         <div role="list" data-queue-relayed-list className="flex max-h-[196px] flex-col overflow-y-auto overscroll-contain px-1 pb-1">
           {relayedRows.map(({ row, source }, pos) => (
-            <RelayedRow key={row.id} raw={source?.text ?? row.raw} from={source?.from}
-              note={relayNote(source?.noWake ?? false)} showNote={mixedRelays}
-              n={own + pos + 1} mid={session.machine_id} cwd={session.cwd} />
+            <RelayedRow
+              key={row.id}
+              raw={source?.text ?? row.raw}
+              from={source?.from}
+              note={relayNote(source?.noWake ?? false)}
+              showNote={mixedRelays}
+              n={own + pos + 1}
+              mid={session.machine_id}
+              cwd={session.cwd}
+              resolveThumbURL={resolveThumbURL}
+              resolveDownloadURL={resolveDownloadURL}
+            />
           ))}
         </div>
       )}
     </div>
   );
+  const stalledSince = session.background_waiting ? undefined : session.background_stalled_since;
+  const waitInspector = hasWait ? (
+    <QueueWaitInspector
+      waitTasks={activeWaitTasks}
+      stalledSince={stalledSince}
+      offline={offline}
+      open={waitOpen}
+      inspectorId={inspectorId}
+      toggleRef={waitToggleRef}
+      hasBelow={shown.length > 0}
+      onClose={() => setWaitOpen(false)}
+      onStopWait={onStopWait}
+      stoppingWait={stoppingWait}
+      onOpenBackgroundTask={onOpenBackgroundTask}
+      onCopyCommand={onCopyCommand}
+      onNotify={onNotify}
+    />
+  ) : null;
   const rowsAndFold = (
     <>
-      {!compact && shown.length > 0 && (
-        <div data-queue-header className="flex items-center gap-1.5 px-3 pt-2 pb-0.5 text-submeta leading-none text-ink-2">
+      {shown.length > 0 && (!compact || hasWait) && (
+        <div
+          data-queue-header
+          className={cx(
+            "flex min-w-0 items-center gap-1.5 px-3 pt-2 text-submeta leading-none text-ink-2",
+            hasWait && waitOpen ? "pb-2" : "pb-0.5",
+          )}
+        >
           <Icon name="clock" size={12} stroke={2} className="shrink-0 text-ink-3" />
-          <span className="font-medium">{t("chat-queuepanel.status")}</span>
+          <span className="shrink-0 font-medium whitespace-nowrap">
+            {hasWait ? t("chat-queuepanel.status_short") : t("chat-queuepanel.status")}
+          </span>
+          {hasWait && (
+            <>
+              <span aria-hidden className="shrink-0 text-ink-3">·</span>
+              <QueueWaitCausePill
+                waitTasks={activeWaitTasks}
+                stalledSince={stalledSince}
+                offline={offline}
+                open={waitOpen}
+                inspectorId={inspectorId}
+                toggleRef={waitToggleRef}
+                onToggle={() => setWaitOpen((o) => !o)}
+              />
+            </>
+          )}
         </div>
       )}
+      {shown.length === 0 && hasWait && !(compact && shownTotal === 0) && (
+        <AmbientBackgroundWaitBar
+          waitTasks={activeWaitTasks}
+          stalledSince={stalledSince}
+          offline={offline}
+          open={waitOpen}
+          inspectorId={inspectorId}
+          toggleRef={waitToggleRef}
+          onToggle={() => setWaitOpen((o) => !o)}
+        />
+      )}
+      {!(compact && shownTotal === 0) && waitInspector}
       {shown.length > 0 && (
         <div ref={list} id={listId} role="list" className="flex max-h-[196px] flex-col overflow-y-auto overscroll-contain px-1 pt-1.5 pb-1">
           {visible.map((row, pos) => rowFor(row, pos))}
@@ -389,28 +681,58 @@ export function QueuePanel({ session, draftKey, canEdit, persona, pending = [], 
     <div
       ref={region}
       role="region"
-      aria-label={t("chat-queuepanel.region")}
+      aria-label={hasQueue ? t("chat-queuepanel.region") : t("chat-queuepanel.wait_region")}
       data-queue-panel
       data-queue-strip={compact || undefined}
-      className={cx("w-full", compact ? "rounded-[12px] bg-surface p-1 shadow-card" : "border-b border-line")}
+      className={cx("w-full", compact && "rounded-[12px] bg-surface p-1 shadow-card")}
       style={{ animation: "fade-in 160ms ease-out both" }}
     >
       {compact ? (
-        <>
-          <button
-            type="button"
-            aria-expanded={open}
-            aria-controls={shown.length > 0 ? listId : undefined}
-            onClick={() => setOpen((o) => !o)}
-            className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-[11.5px] font-medium text-ink-3 transition-colors hover:bg-hover"
-          >
-            <Icon name="inbox" size={13} />
-            <span className="min-w-0 flex-1 truncate">{t("chat-queuepanel.summary", { count: total })}</span>
-            {optimistic.length > 0 ? <QueueSendStatus mid={session.machine_id} sid={session.session_id} id={optimistic[0].id} /> : busy !== null && <Spinner />}
-            <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", open && "rotate-180")} />
-          </button>
-          <Collapse open={open}>{rowsAndFold}</Collapse>
-        </>
+        shownTotal === 0 && hasWait ? (
+          <>
+            <button
+              ref={waitToggleRef}
+              type="button"
+              data-queue-wait-toggle
+              aria-expanded={waitOpen}
+              aria-controls={waitOpen ? inspectorId : undefined}
+              onClick={() => setWaitOpen((o) => !o)}
+              className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-submeta font-medium text-ink-3 transition-colors hover:bg-hover"
+            >
+              <CompactBackgroundWaitLabel
+                waitTasks={activeWaitTasks}
+                stalledSince={stalledSince}
+                offline={offline}
+              />
+              <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", waitOpen && "rotate-180")} />
+            </button>
+            {waitInspector}
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              aria-expanded={open}
+              aria-controls={shown.length > 0 ? listId : undefined}
+              onClick={() => setOpen((o) => !o)}
+              className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-[11.5px] font-medium text-ink-3 transition-colors hover:bg-hover"
+            >
+              <Icon name="inbox" size={13} />
+              <span className="min-w-0 flex-1 truncate">{t("chat-queuepanel.summary", { count: shownTotal })}</span>
+              {optimistic.length > 0 ? (
+                <QueueSendStatus
+                  mid={session.machine_id}
+                  sid={session.session_id}
+                  id={optimistic[0].id}
+                  getSendFeedback={getSendFeedback}
+                  offline={offline}
+                />
+              ) : busy !== null && <Spinner />}
+              <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", open && "rotate-180")} />
+            </button>
+            <Collapse open={open}>{rowsAndFold}</Collapse>
+          </>
+        )
       ) : (
         rowsAndFold
       )}
@@ -443,12 +765,14 @@ const ON_ACTIVE = "opacity-0 transition-opacity group-hover:opacity-100 group-fo
 
 /** Small 28 px thumbnails for photos attached to a queued message (#10871). Uses local preview data URLs when freshly
  *  queued from this page, otherwise loads from the session's machine (file/thumb -> inline file/download -> icon fallback). */
-function QueuedPhotoThumbs({ paths, previews, count, mid, cwd }: {
+function QueuedPhotoThumbs({ paths, previews, count, mid, cwd, resolveThumbURL, resolveDownloadURL }: {
   paths: string[];
   previews?: string[];
   count: number;
   mid: string;
   cwd?: string;
+  resolveThumbURL?: (path: string, size: number) => string;
+  resolveDownloadURL?: (path: string, options: { inline?: boolean }) => string;
 }) {
   const [stage, setStage] = useState<Record<string, number>>({});
   if (count <= 0) return null;
@@ -462,12 +786,26 @@ function QueuedPhotoThumbs({ paths, previews, count, mid, cwd }: {
         const key = local ? `preview-${i}` : path || `preview-${i}`;
         const candidates: string[] = [];
         if (local) candidates.push(local);
-        if (path && mid) {
-          try {
-            candidates.push(fileThumbURL(mid, path, cwd, PHOTO_THUMB_SIZE));
-            candidates.push(fileDownloadURL(mid, path, cwd, { inline: true }));
-          } catch {
-            // environments without storage (e.g. Node static markup) fall back to the icon tile
+        if (path) {
+          if (resolveThumbURL) {
+            const thumb = resolveThumbURL(path, PHOTO_THUMB_SIZE);
+            if (thumb) candidates.push(thumb);
+          } else if (mid && !resolveDownloadURL) {
+            try {
+              candidates.push(fileThumbURL(mid, path, cwd, PHOTO_THUMB_SIZE));
+            } catch {
+              // environments without storage (e.g. Node static markup) fall back to the icon tile
+            }
+          }
+          if (resolveDownloadURL) {
+            const download = resolveDownloadURL(path, { inline: true });
+            if (download) candidates.push(download);
+          } else if (mid && !resolveThumbURL) {
+            try {
+              candidates.push(fileDownloadURL(mid, path, cwd, { inline: true }));
+            } catch {
+              // environments without storage (e.g. Node static markup) fall back to the icon tile
+            }
           }
         }
         const cur = stage[key] ?? 0;
@@ -507,9 +845,37 @@ function QueuedPhotoThumbs({ paths, previews, count, mid, cwd }: {
   );
 }
 
-function QueueSendStatus({ mid, sid, id }: { mid: string; sid: string; id: string }) {
+function QueueSendStatus(props: {
+  mid: string;
+  sid: string;
+  id: string;
+  getSendFeedback?: (id: string) => SendFeedback | undefined;
+  offline?: boolean;
+}) {
+  if (props.getSendFeedback) {
+    return <QueueSendStatusOffline feedback={props.getSendFeedback(props.id)} offline={props.offline} />;
+  }
+  return <DefaultQueueSendFeedback mid={props.mid} sid={props.sid} id={props.id} offline={props.offline} />;
+}
+
+function DefaultQueueSendFeedback({ mid, sid, id, offline }: { mid: string; sid: string; id: string; offline?: boolean }) {
   const feedback = useMessageFeedback(mid, sid, id);
+  return <QueueSendStatusOffline feedback={feedback} offline={offline} />;
+}
+
+function QueueSendStatusOffline({ feedback, offline }: { feedback: SendFeedback | undefined; offline?: boolean }) {
+  if (offline !== undefined) {
+    return <QueueSendStatusView feedback={feedback} offline={offline} />;
+  }
+  return <DefaultQueueOfflineStatus feedback={feedback} />;
+}
+
+function DefaultQueueOfflineStatus({ feedback }: { feedback: SendFeedback | undefined }) {
   const offline = useStore((s) => s.conn === "offline");
+  return <QueueSendStatusView feedback={feedback} offline={offline} />;
+}
+
+function QueueSendStatusView({ feedback, offline }: { feedback: SendFeedback | undefined; offline: boolean }) {
   const label = feedback === "unknown" ? t("lib-outbox.delivery_unknown") :
     feedback === "processing" ? t("chat-segmentview.processing") :
     offline ? t("chat-chatview.waiting_for_hub") : t("chat-segmentview.sending");
@@ -522,7 +888,33 @@ function QueueSendStatus({ mid, sid, id }: { mid: string; sid: string; id: strin
 }
 
 /** One of the owner's queued messages, including a send that is still on its way. */
-function QueueRow({ row, n, mid, sid, cwd, editable, movable, takesNow, sendNowTip, explain, explainId, busy, locked, dragging, rowRef, handleRef, onKey, onPointerDown, onSendNow, onEdit, onDelete }: {
+function QueueRow({
+  row,
+  n,
+  mid,
+  sid,
+  cwd,
+  editable,
+  movable,
+  takesNow,
+  sendNowTip,
+  explain,
+  explainId,
+  busy,
+  locked,
+  dragging,
+  resolveThumbURL,
+  resolveDownloadURL,
+  getSendFeedback,
+  offline,
+  rowRef,
+  handleRef,
+  onKey,
+  onPointerDown,
+  onSendNow,
+  onEdit,
+  onDelete,
+}: {
   row: Row;
   n: number;
   mid: string;
@@ -538,6 +930,10 @@ function QueueRow({ row, n, mid, sid, cwd, editable, movable, takesNow, sendNowT
   busy: boolean;
   locked: boolean;
   dragging: boolean;
+  resolveThumbURL?: (path: string, size: number) => string;
+  resolveDownloadURL?: (path: string, options: { inline?: boolean }) => string;
+  getSendFeedback?: (id: string) => SendFeedback | undefined;
+  offline?: boolean;
   rowRef: (el: HTMLDivElement | null) => void;
   handleRef: (el: HTMLButtonElement | null) => void;
   onKey: (e: React.KeyboardEvent) => void;
@@ -587,7 +983,9 @@ function QueueRow({ row, n, mid, sid, cwd, editable, movable, takesNow, sendNowT
         dragging && "relative z-10 bg-hover",
       )}
     >
-      {row.i < 0 ? <QueueSendStatus mid={mid} sid={sid} id={row.id} /> : movable ? (
+      {row.i < 0 ? (
+        <QueueSendStatus mid={mid} sid={sid} id={row.id} getSendFeedback={getSendFeedback} offline={offline} />
+      ) : movable ? (
         <button
           ref={handleRef}
           type="button"
@@ -608,7 +1006,15 @@ function QueueRow({ row, n, mid, sid, cwd, editable, movable, takesNow, sendNowT
         <span aria-hidden className="size-5 shrink-0" />
       )}
       {photoCount > 0 && (
-        <QueuedPhotoThumbs paths={parts.photos} previews={photoPreviews} count={photoCount} mid={mid} cwd={cwd} />
+        <QueuedPhotoThumbs
+          paths={parts.photos}
+          previews={photoPreviews}
+          count={photoCount}
+          mid={mid}
+          cwd={cwd}
+          resolveThumbURL={resolveThumbURL}
+          resolveDownloadURL={resolveDownloadURL}
+        />
       )}
       <p
         data-queue-row-body
@@ -672,8 +1078,16 @@ function QueueRow({ row, n, mid, sid, cwd, editable, movable, takesNow, sendNowT
 /** One message another conversation (or the system) sent in: only shown. It names the chat it came from once, then its
  *  words on one line; a line cut short opens in place to its whole text (the chevron, or a click on the row that selects
  *  nothing), so nothing it says is left to a hover tooltip, and the opened text can be selected and copied. */
-function RelayedRow({ raw, from, note, showNote, n, mid, cwd }: {
-  raw: string; from?: string; note: string; showNote: boolean; n: number; mid: string; cwd?: string;
+function RelayedRow({ raw, from, note, showNote, n, mid, cwd, resolveThumbURL, resolveDownloadURL }: {
+  raw: string;
+  from?: string;
+  note: string;
+  showNote: boolean;
+  n: number;
+  mid: string;
+  cwd?: string;
+  resolveThumbURL?: (path: string, size: number) => string;
+  resolveDownloadURL?: (path: string, options: { inline?: boolean }) => string;
 }) {
   const parts = useMemo(() => parseQueued(raw), [raw]);
   const marks = queuedMarks(parts);
@@ -722,7 +1136,14 @@ function RelayedRow({ raw, from, note, showNote, n, mid, cwd }: {
             </span>
           )}
           {parts.photos.length > 0 && (
-            <QueuedPhotoThumbs paths={parts.photos} count={parts.photos.length} mid={mid} cwd={cwd} />
+            <QueuedPhotoThumbs
+              paths={parts.photos}
+              count={parts.photos.length}
+              mid={mid}
+              cwd={cwd}
+              resolveThumbURL={resolveThumbURL}
+              resolveDownloadURL={resolveDownloadURL}
+            />
           )}
           <span
             ref={body}

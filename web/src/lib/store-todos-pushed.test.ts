@@ -216,10 +216,46 @@ describe("to-do pushes", () => {
     expect(getState().todosError).toBeTruthy();
     s.push({ type: "todos" });
     await pushedSettle();
+    await vi.advanceTimersByTimeAsync(2000); // pushed complete reads are at least two seconds apart
     await answerAll("back");
     expect(todoReads() - before).toBe(2);
     expect(getState().todosError).toBeNull();
     expect(getState().todos.map((t) => t.title)).toEqual(["back"]);
+  });
+
+  it("keeps pushed complete reads two seconds apart while the list keeps changing", async () => {
+    const s = await online();
+    const before = todoReads();
+    // An agent's work changes the list about every 250 ms for six seconds.
+    for (let t = 0; t < 6000; t += 250) {
+      revision++;
+      s.push({ type: "todos" });
+      await settle();
+      await answerAll(`at ${t}`);
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    await vi.advanceTimersByTimeAsync(2000);
+    await answerAll("settled");
+    const pushedReads = todoReads() - before;
+    expect(pushedReads).toBeGreaterThanOrEqual(3); // the list still follows the changes
+    expect(pushedReads).toBeLessThanOrEqual(4); // not 24 complete reads
+    expect(getState().todos.map((t) => t.title)).toEqual(["settled"]);
+  });
+
+  it("the first change after a quiet spell still reads after the short settle", async () => {
+    const s = await online();
+    const before = todoReads();
+    revision++;
+    s.push({ type: "todos" });
+    await pushedSettle();
+    await answerAll("first");
+    await vi.advanceTimersByTimeAsync(5000);
+    revision++;
+    s.push({ type: "todos" });
+    await pushedSettle();
+    expect(todoReads() - before).toBe(2);
+    await answerAll("second");
+    expect(getState().todos.map((t) => t.title)).toEqual(["second"]);
   });
 
   it("reset cancels a queued pushed read and its old validator", async () => {
@@ -230,5 +266,46 @@ describe("to-do pushes", () => {
     await pushedSettle();
     expect(revisionReads() - before).toBe(0);
     expect(todoReads()).toBe(1);
+  });
+
+  it("issues a fresh post-push GET /todos instead of joining an in-flight pre-event read before any revision exists", async () => {
+    const stale = refreshTodos({ coalesce: true });
+    await settle();
+    expect(reads).toHaveLength(1);
+
+    revision++;
+    todosPushed();
+    await pushedSettle();
+    expect(reads).toHaveLength(2);
+
+    // Newer post-push read resolves first; stale pre-event read resolving later cannot overwrite it.
+    reads[1]!("after push");
+    await settle();
+    reads[0]!("before push");
+    await stale;
+    await settle();
+    expect(getState().todos.map((t) => t.title)).toEqual(["after push"]);
+  });
+
+  it("issues a fresh post-push GET /todos instead of joining an in-flight passive read after revision changes", async () => {
+    const s = await online();
+    const before = todoReads();
+    const stale = refreshTodos({ coalesce: true });
+    await settle();
+    expect(todoReads() - before).toBe(1);
+    expect(reads).toHaveLength(1);
+
+    revision++;
+    s.push({ type: "todos" });
+    await pushedSettle();
+    expect(todoReads() - before).toBe(2);
+    expect(reads).toHaveLength(2);
+
+    reads[1]!("after push");
+    await settle();
+    reads[0]!("before push");
+    await stale;
+    await settle();
+    expect(getState().todos.map((t) => t.title)).toEqual(["after push"]);
   });
 });

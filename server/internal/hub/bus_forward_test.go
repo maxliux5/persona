@@ -23,7 +23,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 // Exercise authentication and the bus codec with in-memory tokens and an RPC pipe, without Postgres.
@@ -179,12 +181,25 @@ func TestBusForwardsTheAssistantRoutes(t *testing.T) {
 		t.Fatalf("the assistant's error: %d %s", resp.StatusCode, body)
 	}
 	<-got
+	if resp, body := do("GET", "/api/v1/task-plans?conversation=c1", ""); resp.StatusCode != 201 {
+		t.Fatalf("pending task plans: %d %s", resp.StatusCode, body)
+	}
+	if req := <-got; req.Method != "GET" || req.Path != "/api/v1/task-plans" || req.Query != "conversation=c1" {
+		t.Fatalf("pending task plans request reached the assistant as %+v", req)
+	}
 	for _, c := range [][2]string{{"POST", "/api/v1/task-plans/p1/start"}, {"GET", "/api/v1/task-trust"},
 		{"DELETE", "/api/v1/task-trust"}, {"POST", "/api/v1/todos/t1/done-check"}, {"GET", "/api/v1/todos"},
+		{"POST", "/api/v1/todos/t1/send-result"},
 		{"POST", "/api/v1/todos/reorganize"},
+		{"POST", "/api/v1/todos/decisions/batch"},
+		{"POST", "/api/v1/todos/t1/blockers"},
+		{"POST", "/api/v1/todos/t1/blockers/blk_1/satisfy"},
+		{"POST", "/api/v1/todos/t1/backend-workspace/prepare"},
+		{"POST", "/api/v1/assistant/repositories/repo_web/mirrors/node1/sync"},
+		{"DELETE", "/api/v1/todos/t1/blockers/blk_1"},
 		{"PUT", "/api/v1/todos/t1/spaces/m1/group/alpha"}, {"GET", "/api/v1/assistant"}, {"PUT", "/api/v1/assistant"},
 		{"POST", "/api/v1/assistant/conversations"}, {"POST", "/api/v1/assistant/main/new"}, {"POST", "/api/v1/assistant/main/clear"},
-		{"DELETE", "/api/v1/assistant/memory/note.md"}} {
+		{"PATCH", "/api/v1/assistant/memory/note.md"}, {"DELETE", "/api/v1/assistant/memory/note.md"}} {
 		if resp, _ := do(c[0], c[1], ""); resp.StatusCode != 201 {
 			t.Fatalf("%s %s: %d", c[0], c[1], resp.StatusCode)
 		}
@@ -211,6 +226,29 @@ func TestBusForwardsTheAssistantRoutes(t *testing.T) {
 	}
 	if resp, _ := do("GET", "/api/v1/machines", ""); resp.StatusCode != 200 {
 		t.Fatalf("the hub's own: %d", resp.StatusCode)
+	}
+}
+
+func TestBusForwardWorkspaceTimeouts(t *testing.T) {
+	mux := http.NewServeMux()
+	(&Hub{}).assistantRoutesRelayed(mux)
+	perRepo := repositorywire.MirrorEnsureTimeout + taskworkspace.GitTimeout + taskworkspace.ColdFetchTimeout
+	for _, tc := range []struct {
+		path string
+		want time.Duration
+	}{
+		{"/api/v1/task-plans/p1/start", 5 * time.Minute},
+		{"/api/v1/assistant/repositories/repo_web/mirrors/node1/sync", repositorywire.MirrorEnsureTimeout + time.Minute},
+		{"/api/v1/todos/t1/backend-workspace/prepare", repositorywire.MaxTaskRepositories*perRepo + taskworkspace.RPCTimeout + time.Minute},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, nil)
+		_, pattern := mux.Handler(req)
+		if pattern == "" {
+			t.Fatalf("no route registered for %s", tc.path)
+		}
+		if got := relayHTTPTimeout(pattern); got != tc.want {
+			t.Errorf("%s relay timeout = %v, want %v", tc.path, got, tc.want)
+		}
 	}
 }
 
@@ -398,6 +436,35 @@ func TestHTTPParamsAreJSONMarshals(t *testing.T) {
 	}
 }
 
+func TestCallHTTPInlineUsesAppendedParams(t *testing.T) {
+	req := assistantwire.HTTPRequest{
+		Method: http.MethodPut, Path: "/example", Query: "a=1&b=2",
+		Body: bytes.Repeat([]byte{0, 0xff, 0x1f}, bodyStreamMin/3+1),
+	}
+	wantLine, err := callLineOf(req, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := managerBusCaller{call: func(_ context.Context, _, method string, params, out any) error {
+		if method != "http.request" {
+			t.Fatalf("method = %q, want http.request", method)
+		}
+		if _, ok := params.(rpc.Appended); !ok {
+			t.Fatalf("large body sent as %T, want rpc.Appended", params)
+		}
+		got, err := callLineOf(params, 0)
+		if err != nil || !bytes.Equal(got, wantLine) {
+			t.Fatalf("appended request wrote %d bytes, %v, want the same %d wire bytes", len(got), err, len(wantLine))
+		}
+		*out.(*assistantwire.HTTPResponse) = assistantwire.HTTPResponse{Status: http.StatusCreated}
+		return nil
+	}}
+	var res assistantwire.HTTPResponse
+	if err := callHTTPInline(t.Context(), caller, assistantwire.HTTPMethod, req, &res); err != nil || res.Status != http.StatusCreated {
+		t.Fatalf("callHTTPInline = %+v, %v, want HTTP 201", res, err)
+	}
+}
+
 // httpParams appends the body after the rest of the request: it is HTTPRequest's last field, left out when empty,
 // and method and path, always written, come before it.
 func TestHTTPRequestBodyIsLast(t *testing.T) {
@@ -494,4 +561,114 @@ func withoutSeq(b []byte) json.RawMessage {
 	delete(m, "event_seq")
 	out, _ := json.Marshal(m)
 	return out
+}
+
+// A client that cancels a forwarded bus request before an answer arrives gets 499 (client closed)
+// instead of a server 502, while forwardSend keeps its 502 write-in-doubt semantics intact (#22224).
+func TestBusForwardClientCancelIs499AndSendStays502(t *testing.T) {
+	h := newTestHub(t)
+	hubIn, assistantOut := io.Pipe()
+	assistantIn, hubOut := io.Pipe()
+	hp, ap := rpc.New("h", hubOut), rpc.New("a", assistantOut)
+	reached := make(chan struct{}, 2)
+	release := make(chan struct{})
+	ap.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		reached <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-release:
+			return assistantwire.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"ok":true}`)}, nil
+		}
+	}
+	busCtx, cancelBus := context.WithCancel(context.Background())
+	go hp.Serve(busCtx, hubIn)
+	go ap.Serve(busCtx, assistantIn)
+	t.Cleanup(func() {
+		close(release)
+		cancelBus()
+		hp.Close(io.EOF)
+		ap.Close(io.EOF)
+		_ = hubIn.Close()
+		_ = assistantIn.Close()
+		_ = hubOut.Close()
+		_ = assistantOut.Close()
+	})
+	h.bus.current = map[string]*busConn{busAssistant: {peer: hp}}
+
+	// 1. Non-send forwardHTTP: client cancel -> bare 499.
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/assistant/runs", nil).WithContext(reqCtx)
+	w := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.forwardHTTP(w, r, busAssistant)
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not reach assistant")
+	}
+	cancelReq()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forwardHTTP did not finish after client cancel")
+	}
+	if w.Code != statusClientClosedRequest || w.Body.Len() != 0 {
+		t.Fatalf("client-cancelled forwardHTTP: code=%d body=%q, want bare 499", w.Code, w.Body.String())
+	}
+
+	// 2. forwardSend: client cancel keeps 502 (never silently mapped to 499).
+	sendCtx, cancelSend := context.WithCancel(context.Background())
+	sr := httptest.NewRequest(http.MethodPost, "/api/v1/inbox/m1/reply", strings.NewReader(`{"text":"hi"}`)).WithContext(sendCtx)
+	sw := httptest.NewRecorder()
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		h.forwardSend(sw, sr, busAssistant)
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("send request did not reach assistant")
+	}
+	cancelSend()
+	select {
+	case <-sendDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forwardSend did not finish after client cancel")
+	}
+	if sw.Code != http.StatusBadGateway {
+		t.Fatalf("client-cancelled forwardSend: code=%d body=%q, want 502", sw.Code, sw.Body.String())
+	}
+
+	// 3. forwardSend on bus drop still returns 502 assistant_in_doubt with delivered=unknown.
+	dropCtx := context.Background()
+	dr := httptest.NewRequest(http.MethodPost, "/api/v1/inbox/m1/reply", strings.NewReader(`{"text":"hi"}`)).WithContext(dropCtx)
+	dw := httptest.NewRecorder()
+	dropDone := make(chan struct{})
+	go func() {
+		defer close(dropDone)
+		h.forwardSend(dw, dr, busAssistant)
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("drop send request did not reach assistant")
+	}
+	hp.Close(io.EOF)
+	select {
+	case <-dropDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("forwardSend did not finish after bus drop")
+	}
+	var body map[string]any
+	if err := json.Unmarshal(dw.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v (%q)", err, dw.Body.String())
+	}
+	if dw.Code != http.StatusBadGateway || body["code"] != assistantwire.CodeAssistantInDoubt || body["delivered"] != "unknown" {
+		t.Fatalf("bus-dropped forwardSend: code=%d body=%v", dw.Code, body)
+	}
 }

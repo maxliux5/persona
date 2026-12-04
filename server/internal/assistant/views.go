@@ -6,8 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/healthhost"
+	"github.com/nwverse/persona/server/internal/wireids"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -83,6 +88,9 @@ func (s *Service) toolView(ctx context.Context, machine, conversation, name stri
 	}
 	if err != nil {
 		return "", err
+	}
+	if name == "view_update" && strings.HasPrefix(in.ID, healthhost.CardPrefix) {
+		return "", errors.New("forbidden: this card belongs to Health; use health_strength")
 	}
 	if row.MachineID != machine {
 		return "", errors.New("forbidden: this card was created by an assistant conversation on another machine")
@@ -165,7 +173,8 @@ func (s *Service) viewChanged(v wire.AssistantView) {
 		b.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		s.event(ctx, map[string]any{"type": "assistant_view", "conversation": latest.Conversation, "view": latest})
+		s.conversationEvent(ctx, latest.Conversation, assistantwire.AssistantViewEvent{
+			Conversation: wireids.ConversationID(latest.Conversation), Type: assistantwire.AssistantViewChanged, View: latest})
 	})
 }
 

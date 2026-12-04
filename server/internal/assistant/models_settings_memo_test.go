@@ -70,7 +70,7 @@ func memoFixture(t *testing.T) (*Service, *downStore, *settingReadCounter) {
 	setModel(t, s, "kb", ModelBinding{Provider: "launcher.api2", Model: "large"})
 	setModel(t, s, assistantwire.ExtensionPurposePrefix+"curator", ModelBinding{Provider: "launcher.api1"})
 	counter := &settingReadCounter{downStore: st, reads: map[string]int{}}
-	s.store = func() Store { return counter }
+	s.setStore(func() Store { return counter })
 	return s, st, counter
 }
 
@@ -143,7 +143,7 @@ func TestModelConfigMemoChangesNoAnswer(t *testing.T) {
 		}
 		purposes = append(purposes, p)
 	}
-	if got, want := modelRequest(s, "GET", "", "").Body.String(), jsonBody(t, map[string]any{"purposes": purposes, "providers": providers}); got != want {
+	if got, want := modelRequest(s, "GET", "", "").Body.String(), jsonBody(t, map[string]any{"purposes": purposes, "providers": providers, "default_permission_mode": s.settings(ctx).DefaultPermissionMode}); got != want {
 		t.Fatalf("GET model-config changed with the memo:\n got %s\nwant %s", got, want)
 	}
 	for _, id := range append(ids, "inbox.draft", "translate") {
@@ -151,7 +151,7 @@ func TestModelConfigMemoChangesNoAnswer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := modelRequest(s, "GET", id, "").Body.String(), jsonBody(t, map[string]any{"purpose": p, "providers": providers}); got != want {
+		if got, want := modelRequest(s, "GET", id, "").Body.String(), jsonBody(t, map[string]any{"purpose": p, "providers": providers, "default_permission_mode": s.settings(ctx).DefaultPermissionMode}); got != want {
 			t.Fatalf("GET purposes/%s changed with the memo:\n got %s\nwant %s", id, got, want)
 		}
 	}

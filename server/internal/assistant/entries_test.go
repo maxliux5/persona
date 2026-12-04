@@ -2,16 +2,22 @@ package assistant
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -57,7 +63,7 @@ func TestEntriesHTTPRPCAndWrongEvent(t *testing.T) {
 	h := &entriesHub{fakeHub: e.f}
 	e.s.hub = h
 	status, _ := serveJSON(t, e.s, "POST", "/api/v1/assistant/entries/entry-example/wrong", "", "")
-	if status != 200 || len(h.events) != 1 || h.events[0].ID != fixture.ID || h.events[0].Status != "wrong" {
+	if status != 200 || len(h.events) != 1 || h.events[0].ID != string(fixture.ID) || h.events[0].Status != "wrong" {
 		t.Fatalf("wrong: %d %+v", status, h.events)
 	}
 	before := h.events[0].RecordID
@@ -144,7 +150,7 @@ func TestEntriesCardAnswerStructuredAndDefaultsExcluded(t *testing.T) {
 		t.Fatalf("card result: %+v %v", out, err)
 	}
 	got := out.Entries[0]
-	if got.Source.Card != ix.ID || got.Source.Machine != "box" || got.Quote != "Stage" || got.Decision == nil || !reflect.DeepEqual(got.Decision.Rejected, []string{"Release"}) || got.Decision.Reversible == nil || !*got.Decision.Reversible {
+	if got.Source.Card != proto.AssistantEntryCardID(ix.ID) || got.Source.Machine != "box" || got.Quote != "Stage" || got.Decision == nil || !reflect.DeepEqual(got.Decision.Rejected, []string{"Release"}) || got.Decision.Reversible == nil || !*got.Decision.Reversible {
 		t.Fatalf("structured card: %+v", got)
 	}
 	if err := e.s.ledgerCardDecisions(ctx, ix, answer, "resolved"); err != nil {
@@ -171,7 +177,7 @@ func TestEntriesAskUserAnswerIsQueryableAndModelQuotesStayInferred(t *testing.T)
 	e.mustEnd(ix.ID, `{"answers":{"Merge the release PR now?":"Wait"}}`)
 	raw, err := e.s.toolEntries(ctx, "server", "c1x1x1", "decisions_query", json.RawMessage(`{"by":"user"}`))
 	var out proto.AssistantEntriesResult
-	if err != nil || json.Unmarshal([]byte(raw), &out) != nil || len(out.Entries) != 1 || out.Entries[0].Source.Card != ix.ID {
+	if err != nil || json.Unmarshal([]byte(raw), &out) != nil || len(out.Entries) != 1 || out.Entries[0].Source.Card != proto.AssistantEntryCardID(ix.ID) {
 		t.Fatalf("query after ask_user: %s %v", raw, err)
 	}
 	input := json.RawMessage(`{"entry":{"text":"Stage the example release.","decision":{"options":["Stage","Release"],"selected":["Stage"],"rejected":["Release"],"reason":"Retain rollback.","reversible":true}},"user_quotes":[{"quote":"Use the example workflow.","source":{"machine":"server","session":"c1x1x1","msg_uuid":"message-example"},"trust":"user_verbatim"}]}`)
@@ -212,7 +218,7 @@ func TestEntriesHTTPPersonalGrantRevocationAndCategories(t *testing.T) {
 		return []byte(`{"ok":true,"machine_id":"a-different-computer"}`), nil
 	}
 	for _, space := range []string{"", "health", "finance", "relationship"} {
-		item := proto.AssistantEntry{ID: "entry-space-" + space, Type: "decision", Text: "Keep the example choice.", Quote: "Stage", OriginSpace: space, Category: []string{"health", "finance"}, Source: proto.AssistantEntrySource{Machine: "computer-example", Session: "session-example", Message: "message-example"}, Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: true}, By: "user", Trust: "user_verbatim", Status: "active", Decision: &proto.AssistantEntryDecision{Options: []string{"Stage", "Release"}, Selected: []string{"Stage"}, Rejected: []string{"Release"}, Reason: "Example rationale."}}
+		item := proto.AssistantEntry{ID: proto.AssistantEntryID("entry-space-" + space), Type: "decision", Text: "Keep the example choice.", Quote: "Stage", OriginSpace: space, Category: []string{"health", "finance"}, Source: proto.AssistantEntrySource{Machine: "computer-example", Session: "session-example", Message: "message-example"}, Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: true}, By: "user", Trust: "user_verbatim", Status: "active", Decision: &proto.AssistantEntryDecision{Options: []string{"Stage", "Release"}, Selected: []string{"Stage"}, Rejected: []string{"Release"}, Reason: "Example rationale."}}
 		if _, err := database.AppendAssistantEntry(ctx, item); err != nil {
 			t.Fatal(err)
 		}
@@ -229,9 +235,7 @@ func TestEntriesHTTPPersonalGrantRevocationAndCategories(t *testing.T) {
 	}
 	// The read below is of the user's own extension. Keep its real trust in the store the production filter reads;
 	// the transport grant alone cannot make a third-party extension's categories visible.
-	if err := database.SetExtensionTrust(ctx, "example-reader", assistantwire.ExtensionTrustOwner, nil, "user"); err != nil {
-		t.Fatal(err)
-	}
+	setTestExtensionTrust(t, ctx, database, "example-reader", assistantwire.ExtensionTrustOwner, nil)
 	code, out := get("example-reader")
 	if code != 200 || len(out.Entries) != 4 || !reflect.DeepEqual(out.Entries[0].Category, []string{"health", "finance"}) {
 		t.Fatalf("approved cross-space personal read: %d %+v", code, out)
@@ -275,6 +279,102 @@ func TestEntriesHTTPPersonalGrantRevocationAndCategories(t *testing.T) {
 	}
 }
 
+func TestEntriesExtensionCategoryFilteringPaginationAndUnknowns(t *testing.T) {
+	database := todoTestDB(t)
+	e := newTodoEnv(t, database)
+	ctx := context.Background()
+	h := &entriesAccessHub{fakeHub: e.f, allowed: true, personal: true}
+	e.s.hub = h
+	e.s.entriesDial = func(context.Context, any) ([]byte, error) {
+		return []byte(`{"ok":true,"machine_id":"a-different-computer"}`), nil
+	}
+	appendRule := func(id, space string, cats []string, personal bool) {
+		t.Helper()
+		item := proto.AssistantEntry{ID: proto.AssistantEntryID(id), Type: "rule", Text: "Example entry " + id, OriginSpace: space, Category: cats, Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: personal}, By: "agent", Trust: "agent", Status: "active"}
+		if _, err := database.AppendAssistantEntry(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Interleave hidden sensitive entries before, between, and after readable entries.
+	appendRule("e1-hidden-health", "health", nil, true)
+	appendRule("e2-hidden-nonpersonal-fin", "", []string{categoryFinance}, false)
+	appendRule("e3-gen-1", "", nil, true)
+	appendRule("e4-hidden-unknown-cat", "", []string{"future_secret"}, false)
+	appendRule("e5-gen-2", "", nil, false)
+	appendRule("e6-hidden-fin", "", []string{categoryFinance}, true)
+	appendRule("e7-gen-3", "", nil, true)
+	appendRule("e8-hidden-tail", "health", []string{categoryHealth}, true)
+
+	rpcCtx := assistantwire.WithEntriesReader(ctx, "example-reader")
+	list := func(limit int, after string) proto.AssistantEntriesResult {
+		t.Helper()
+		raw, _ := json.Marshal(proto.AssistantEntriesParams{Limit: limit, After: after})
+		val, handled, err := e.s.conversationsRequest(rpcCtx, assistantwire.MethodAssistantEntriesList, raw)
+		if err != nil || !handled {
+			t.Fatalf("list(%d, %q): %v", limit, after, err)
+		}
+		return val.(proto.AssistantEntriesResult)
+	}
+
+	// Page 1: skips e1/e2/e4, returns e3 and e5, HasMore=true because e7 exists.
+	p1 := list(2, "")
+	if !slices.Equal(entryIDList(p1.Entries), []string{"e3-gen-1", "e5-gen-2"}) || !p1.HasMore {
+		t.Fatalf("page 1: ids=%v has_more=%v", entryIDList(p1.Entries), p1.HasMore)
+	}
+	// Page 2: skips e6 and trailing e8, returns e7 with HasMore=false.
+	p2 := list(2, p1.After)
+	if !slices.Equal(entryIDList(p2.Entries), []string{"e7-gen-3"}) || p2.HasMore {
+		t.Fatalf("page 2: ids=%v has_more=%v", entryIDList(p2.Entries), p2.HasMore)
+	}
+	// Page 3: empty, retains p2.After without leaking hidden e8's id in the cursor.
+	p3 := list(2, p2.After)
+	if len(p3.Entries) != 0 || p3.HasMore || p3.After != p2.After {
+		t.Fatalf("page 3: %+v (want after=%q)", p3, p2.After)
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(p3.After)
+	if err != nil || !strings.Contains(string(decoded), `"e7-gen-3"`) || strings.Contains(string(decoded), "e8-hidden-tail") {
+		t.Fatalf("cursor decode: %q %v", string(decoded), err)
+	}
+
+	// Multi-batch scan: >51 hidden entries followed by a visible entry still returns the visible entry in one request.
+	for i := range 55 {
+		appendRule(fmt.Sprintf("e-hidden-pad-%02d", i), "health", nil, true)
+	}
+	appendRule("e9-gen-after-pad", "", nil, true)
+	p4 := list(2, p2.After)
+	if !slices.Equal(entryIDList(p4.Entries), []string{"e9-gen-after-pad"}) || p4.HasMore {
+		t.Fatalf("multi-batch scan: ids=%v has_more=%v", entryIDList(p4.Entries), p4.HasMore)
+	}
+
+	// Granting all known categories still hides unknown category e4-hidden-unknown-cat, while opening non-personal finance e2.
+	setTestExtensionTrust(t, ctx, database, "example-reader", assistantwire.ExtensionTrustThirdParty, infoCategories)
+	allKnown := list(100, "")
+	if slices.Contains(entryIDList(allKnown.Entries), "e4-hidden-unknown-cat") {
+		t.Fatalf("unknown category leaked to third party: %v", entryIDList(allKnown.Entries))
+	}
+	for _, want := range []string{"e1-hidden-health", "e2-hidden-nonpersonal-fin", "e3-gen-1", "e5-gen-2", "e6-hidden-fin", "e7-gen-3", "e8-hidden-tail", "e9-gen-after-pad"} {
+		if !slices.Contains(entryIDList(allKnown.Entries), want) {
+			t.Fatalf("all known categories missing %s: %v", want, entryIDList(allKnown.Entries))
+		}
+	}
+
+	// Owner extension sees the unknown-category entry too.
+	setTestExtensionTrust(t, ctx, database, "example-reader", assistantwire.ExtensionTrustOwner, nil)
+	ownerAll := list(100, "")
+	if len(ownerAll.Entries) != 8+55+1 || !slices.Contains(entryIDList(ownerAll.Entries), "e4-hidden-unknown-cat") {
+		t.Fatalf("owner extension should see all 64 entries, got %d", len(ownerAll.Entries))
+	}
+
+	// Unnamed RPC read (no WithEntriesReader) is treated as a third party with no category grants.
+	var unnamed proto.AssistantEntriesResult
+	if err := askConversations(t, e.s, assistantwire.MethodAssistantEntriesList, `{"limit":100}`, &unnamed); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(entryIDList(unnamed.Entries), []string{"e5-gen-2"}) {
+		t.Fatalf("unnamed RPC read: got %v", entryIDList(unnamed.Entries))
+	}
+}
+
 func TestEntriesCollectOwnerCardAnswersAcrossSourceSpaces(t *testing.T) {
 	database := todoTestDB(t)
 	e := newTodoEnv(t, database)
@@ -287,5 +387,68 @@ func TestEntriesCollectOwnerCardAnswersAcrossSourceSpaces(t *testing.T) {
 	out, err := database.ListAssistantEntries(ctx, proto.AssistantEntriesParams{By: "user"}, true)
 	if err != nil || len(out.Entries) != 1 || out.Entries[0].OriginSpace != "health" || len(out.Entries[0].Category) != 0 {
 		t.Fatalf("source/category: %+v %v", out, err)
+	}
+}
+
+// TestEntriesDecisionRecordStrictUnknownFields locks the write boundary: an
+// outer DisallowUnknownFields decoder stops at AssistantEntry's custom
+// UnmarshalJSON, so decision_record decodes entry and each nested user_quotes
+// entry through UnmarshalJSONStrict and answers CodeInvalidParams on any
+// unknown field. Legal entries, including the expires_at null/non-zero shapes,
+// still land.
+func TestEntriesDecisionRecordStrictUnknownFields(t *testing.T) {
+	database := todoTestDB(t)
+	e := newTodoEnv(t, database)
+	ctx := context.Background()
+	record := func(raw string) error {
+		_, err := e.s.toolEntries(ctx, "server", "c1x1x1", "decision_record", json.RawMessage(raw))
+		return err
+	}
+	// Legal entries land: an explicit null deadline and a non-zero one.
+	if err := record(`{"entry":{"text":"Stage the example release.","expires_at":null,"decision":{"options":["Stage","Release"],"selected":["Stage"],"rejected":["Release"],"reason":"Retain rollback.","reversible":true}}}`); err != nil {
+		t.Fatalf("entry with expires_at null rejected: %v", err)
+	}
+	deadline := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	if err := record(`{"entry":{"text":"Keep the release notes tidy.","expires_at":"` + deadline + `","decision":{"options":["Tidy","Leave"],"selected":["Tidy"],"rejected":["Leave"],"reason":"One hour of cleanup.","reversible":true}}}`); err != nil {
+		t.Fatalf("entry with non-zero expires_at rejected: %v", err)
+	}
+	// A legal user_quote lands alongside its entry.
+	if err := record(`{"entry":{"text":"Quote the workflow.","decision":{"options":["Quote","Skip"],"selected":["Quote"]}},"user_quotes":[{"quote":"Use the example workflow.","source":{"machine":"server","session":"c1x1x1","msg_uuid":"message-example"},"trust":"user_verbatim"}]}`); err != nil {
+		t.Fatalf("valid user_quotes rejected: %v", err)
+	}
+	landed, err := database.ListAssistantEntries(ctx, proto.AssistantEntriesParams{}, true)
+	if err != nil || len(landed.Entries) != 4 {
+		t.Fatalf("valid calls wrote %d entries, want 4: %v", len(landed.Entries), err)
+	}
+	var nullDeadline, setDeadline int
+	for _, en := range landed.Entries {
+		if en.ExpiresAt.IsZero() {
+			nullDeadline++
+		} else {
+			setDeadline++
+		}
+	}
+	if nullDeadline != 3 || setDeadline != 1 {
+		t.Fatalf("deadline shapes = null %d / set %d, want 3/1", nullDeadline, setDeadline)
+	}
+	// Every strict failure answers CodeInvalidParams and writes nothing.
+	for name, raw := range map[string]string{
+		"unknown entry field":        `{"entry":{"text":"Stage it.","bogus":true}}`,
+		"unknown nested entry field": `{"entry":{"text":"Stage it.","source":{"machine":"server","bogus":true}}}`,
+		"unknown user_quotes field":  `{"entry":{"text":"Stage it."},"user_quotes":[{"quote":"q","bogus":true}]}`,
+		"unknown envelope field":     `{"entry":{"text":"Stage it."},"bogus":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if code := rpcCode(record(raw)); code != bus.CodeInvalidParams {
+				t.Fatalf("code = %q, want %q", code, bus.CodeInvalidParams)
+			}
+		})
+	}
+	after, err := database.ListAssistantEntries(ctx, proto.AssistantEntriesParams{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Entries) != 4 {
+		t.Fatalf("failed strict calls wrote entries: have %d, want 4", len(after.Entries))
 	}
 }

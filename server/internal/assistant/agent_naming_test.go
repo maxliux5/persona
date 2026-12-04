@@ -42,7 +42,8 @@ func TestBadAgentNames(t *testing.T) {
 
 func TestAgentNameDue(t *testing.T) {
 	now := time.Now()
-	c := proto.Session{SessionID: "s1", Title: "Claude Code", TitleSource: proto.TitleSourcePrompt, Status: proto.StatusWorking, UpdatedAt: now, OutputTokens: 100}
+	c := proto.Session{SessionID: "s1", Title: "Claude Code", TitleSource: proto.TitleSourcePrompt, Status: proto.StatusWorking, UpdatedAt: now}
+	c.SetOutputTokens(100)
 	if !agentNameDue(Settings{}, agentNameRecord{}, c, now) {
 		t.Fatal("fresh defaults must correct a placeholder")
 	}
@@ -65,7 +66,7 @@ func TestAgentNameDue(t *testing.T) {
 	for _, mutate := range []func(*Settings, *agentNameRecord, *proto.Session){
 		func(v *Settings, r *agentNameRecord, c *proto.Session) { off := false; v.AgentAutoNaming = &off },
 		func(v *Settings, r *agentNameRecord, c *proto.Session) { r.Changes = 3 },
-		func(v *Settings, r *agentNameRecord, c *proto.Session) { c.OutputTokens = r.NamedOutput },
+		func(v *Settings, r *agentNameRecord, c *proto.Session) { c.SetOutputTokens(r.NamedOutput) },
 		func(v *Settings, r *agentNameRecord, c *proto.Session) { c.Status = proto.StatusIdle },
 		func(v *Settings, r *agentNameRecord, c *proto.Session) { c.UpdatedAt = now.Add(-time.Hour) },
 		func(v *Settings, r *agentNameRecord, c *proto.Session) { r.NamedAt = now.Add(-time.Hour) },
@@ -106,7 +107,11 @@ func namingFixture(t *testing.T, answer func(http.ResponseWriter, *http.Request)
 	// Different configured defaults prove that the sorting purpose is used, not title processing.
 	f.hello.Models.AI = ai.Config{BaseURL: model.URL, APIKey: "fixture", Model: "processing"}
 	f.hello.Models.TriageAI = &ai.Config{BaseURL: model.URL, APIKey: "fixture", Model: "sorting", ReasoningEffort: "off"}
-	f.sessions["server"] = []proto.Session{{SessionID: "s1", Title: "◐ Claude Code", TitleSource: proto.TitleSourcePrompt, Status: proto.StatusWorking, UpdatedAt: time.Now(), OutputTokens: 123}}
+	f.sessions["server"] = []proto.Session{func() proto.Session {
+		c := proto.Session{SessionID: "s1", Title: "◐ Claude Code", TitleSource: proto.TitleSourcePrompt, Status: proto.StatusWorking, UpdatedAt: time.Now()}
+		c.SetOutputTokens(123)
+		return c
+	}()}
 	f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: "用中文工作，最后用中文汇报。修复 PDF 导出时丢失图片的问题。"}, {Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "正在检查导出图片的路径。"}, {Seq: 3, Role: "user", Kind: proto.KindText, Text: "先保证导出文件里能看到图片。"}}
 	return newTestService(t, f), f, calls
 }
@@ -165,7 +170,7 @@ func TestAgentNameLedgerWriteFailureDoesNotPublish(t *testing.T) {
 	s, f, calls := namingFixture(t, func(w http.ResponseWriter, r *http.Request) { namingReply(w, "Fix export") })
 	// Admission must fail before model dispatch when the durable lease cannot be saved.
 	base := s.store()
-	s.store = func() Store { return failingAgentNameStore{base} }
+	s.setStore(func() Store { return failingAgentNameStore{base} })
 	c := f.sessions["server"][0]
 	if s.tryAgentName(context.Background(), "server", c, time.Now()) || calls.Load() != 0 || s.agentDisplayName("server", c) != "" {
 		t.Fatal("failed lease was dispatched or published")
@@ -267,7 +272,7 @@ func TestAgentNamePeriodicRefreshUsesNewOutputAndTotalLimit(t *testing.T) {
 	if !s.agentNamesLocked(context.Background()) {
 		t.Fatal("ledger load")
 	}
-	rec := agentNameRecord{Machine: "server", Session: c.SessionID, Title: "整理导出文档", RawTitle: c.Title, Changes: 1, NamedAt: time.Now().Add(-25 * time.Hour), NamedOutput: c.OutputTokens}
+	rec := agentNameRecord{Machine: "server", Session: c.SessionID, Title: "整理导出文档", RawTitle: c.Title, Changes: 1, NamedAt: time.Now().Add(-25 * time.Hour), NamedOutput: int(c.OutputTokensValue())}
 	if err := s.putAgentNameLocked(context.Background(), key, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +280,7 @@ func TestAgentNamePeriodicRefreshUsesNewOutputAndTotalLimit(t *testing.T) {
 	if s.tryAgentName(context.Background(), "server", c, time.Now()) || calls.Load() != 0 {
 		t.Fatal("periodic refresh without new output")
 	}
-	c.OutputTokens++
+	c.SetOutputTokens(int(c.OutputTokensValue()) + 1)
 	f.setSessions("server", c)
 	if !s.tryAgentName(context.Background(), "server", c, time.Now()) || calls.Load() != 1 {
 		t.Fatal("new output did not trigger refresh")
@@ -298,7 +303,7 @@ func TestAgentNameUnchangedResultKeepsConfiguredInterval(t *testing.T) {
 	if !s.agentNamesLocked(context.Background()) {
 		t.Fatal("ledger load")
 	}
-	rec := agentNameRecord{Machine: "server", Session: c.SessionID, Title: "修复 PDF 导出图片", RawTitle: c.Title, Changes: 1, NamedAt: time.Now().Add(-25 * time.Hour), NamedOutput: c.OutputTokens - 1}
+	rec := agentNameRecord{Machine: "server", Session: c.SessionID, Title: "修复 PDF 导出图片", RawTitle: c.Title, Changes: 1, NamedAt: time.Now().Add(-25 * time.Hour), NamedOutput: int(c.OutputTokensValue()) - 1}
 	if err := s.putAgentNameLocked(context.Background(), key, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -310,10 +315,10 @@ func TestAgentNameUnchangedResultKeepsConfiguredInterval(t *testing.T) {
 	s.agentNames.mu.Lock()
 	got := s.agentNames.records[key]
 	s.agentNames.mu.Unlock()
-	if got.Changes != 1 || got.NamedOutput != c.OutputTokens || !got.NamedAt.Equal(now) {
+	if got.Changes != 1 || got.NamedOutput != int(c.OutputTokensValue()) || !got.NamedAt.Equal(now) {
 		t.Fatalf("unchanged name did not advance its cost baseline: %+v", got)
 	}
-	c.OutputTokens++
+	c.SetOutputTokens(int(c.OutputTokensValue()) + 1)
 	c.UpdatedAt = now.Add(2 * time.Hour)
 	v := s.settings(context.Background())
 	if agentNameDue(v, got, c, now.Add(2*time.Hour)) {
@@ -374,4 +379,128 @@ func TestAgentNameContextBoundsAndGolden(t *testing.T) {
 	}
 	golden(t, "agent_session_name.system", prompts.RenderAgentSessionName())
 	golden(t, "agent_session_name.input", prompts.RenderAgentSessionNameInput(prompts.AgentSessionNameInput{First: "Fix image export.", Recent: "user: Keep the image in the exported file.\nassistant: Checking the export path."}))
+}
+
+// Regression test (#22224): background auto-naming skips Agent-introduced and subagent sessions.
+func TestAgentNameSkipsAgentIntroducedAndSubagent(t *testing.T) {
+	now := time.Now()
+	base := proto.Session{SessionID: "s1", Title: "Claude Code", TitleSource: proto.TitleSourcePrompt, Status: proto.StatusWorking, UpdatedAt: now}
+	if !agentNameDue(Settings{}, agentNameRecord{}, base, now) {
+		t.Fatal("baseline user session should be eligible")
+	}
+
+	sub := base
+	sub.IsSubagent = true
+	if agentNameDue(Settings{}, agentNameRecord{}, sub, now) {
+		t.Fatal("subagent session must not be due for auto-naming")
+	}
+
+	intro := base
+	intro.SetAgentIntroduced(true)
+	if agentNameDue(Settings{}, agentNameRecord{}, intro, now) {
+		t.Fatal("agent_introduced session must not be due for auto-naming")
+	}
+
+	s, f, calls := namingFixture(t, func(w http.ResponseWriter, r *http.Request) { namingReply(w, "Fix export") })
+	f.setSessions("server", sub, intro)
+	if s.tryAgentName(context.Background(), "server", sub, now) || s.tryAgentName(context.Background(), "server", intro, now) {
+		t.Fatal("tryAgentName must skip subagent and agent_introduced sessions")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 model calls, got %d", calls.Load())
+	}
+}
+
+// Regression test (#22224): no_dialogue must not burn permanent Failures or spam retries/logs while session
+// activity is unchanged, and must name the session once new transcript activity and dialogue arrive.
+func TestAgentNameNoDialogueDefersUntilActivityWithoutBurningFailures(t *testing.T) {
+	s, f, calls := namingFixture(t, func(w http.ResponseWriter, r *http.Request) { namingReply(w, "Fix PDF export") })
+	f.items = nil // no user/assistant text dialogue yet
+
+	var logs []string
+	s.logf = func(format string, args ...any) {
+		logs = append(logs, format)
+	}
+
+	t0 := time.Now().Truncate(time.Second)
+	c := proto.Session{
+		SessionID:   "s1",
+		Title:       "Claude Code",
+		TitleSource: proto.TitleSourcePrompt,
+		Status:      proto.StatusWorking,
+		Rev:         1,
+		UpdatedAt:   t0,
+	}
+	c.SetOutputTokens(0)
+	f.setSessions("server", c)
+
+	// 1. First pass sees no_dialogue: logs once, records activity marker, keeps Failures == 0.
+	if !s.tryAgentName(context.Background(), "server", c, t0) {
+		t.Fatal("first attempt should have run")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("model should not be called on no_dialogue, calls=%d", calls.Load())
+	}
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 log on initial no_dialogue, got %d", len(logs))
+	}
+	key := agentNameKey("server", c.SessionID)
+	s.agentNames.mu.Lock()
+	rec := s.agentNames.records[key]
+	s.agentNames.mu.Unlock()
+	if rec.Failures != 0 || rec.LastFailure != "no_dialogue" || rec.NoDialogueRev != 1 || !rec.NoDialogueUpdatedAt.Equal(t0) {
+		t.Fatalf("unexpected ledger record after no_dialogue: %+v", rec)
+	}
+
+	// 2. Repeated polls with unchanged activity are deferred (even hours later) with zero retries or logs.
+	for i := 1; i <= 5; i++ {
+		if s.tryAgentName(context.Background(), "server", c, t0.Add(time.Duration(i)*time.Hour)) {
+			t.Fatalf("attempt %d retried without new session activity", i)
+		}
+	}
+	if len(logs) != 1 {
+		t.Fatalf("no_dialogue spammed logs while unchanged: %d", len(logs))
+	}
+
+	// 3. Even if activity advances > agentNamingFailureLimit times before dialogue appears, Failures stays 0
+	// (never permanently blacklisted) and repeated no_dialogue does not spam logs.
+	for step := 2; step <= agentNamingFailureLimit+2; step++ {
+		c.Rev = int64(step)
+		c.UpdatedAt = t0.Add(time.Duration(step) * time.Minute)
+		f.setSessions("server", c)
+		if !s.tryAgentName(context.Background(), "server", c, c.UpdatedAt) {
+			t.Fatalf("step %d with new Rev did not recheck", step)
+		}
+	}
+	s.agentNames.mu.Lock()
+	rec = s.agentNames.records[key]
+	s.agentNames.mu.Unlock()
+	if rec.Failures != 0 {
+		t.Fatalf("no_dialogue burned permanent Failures: %+v", rec)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("repeated no_dialogue spammed logs: got %d, want 1", len(logs))
+	}
+
+	// 4. Once real dialogue arrives alongside new activity, the session is named cleanly.
+	f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Fix PDF image export"}}
+	c.Rev = 100
+	c.UpdatedAt = t0.Add(20 * time.Minute)
+	c.SetOutputTokens(42)
+	f.setSessions("server", c)
+	if !s.tryAgentName(context.Background(), "server", c, c.UpdatedAt) {
+		t.Fatal("session with new dialogue was not named (permanently blacklisted)")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 model call once dialogue arrived, got %d", calls.Load())
+	}
+	if got := s.agentDisplayName("server", c); got != "Fix PDF export" {
+		t.Fatalf("expected named title, got %q", got)
+	}
+	s.agentNames.mu.Lock()
+	rec = s.agentNames.records[key]
+	s.agentNames.mu.Unlock()
+	if rec.Failures != 0 || rec.LastFailure != "" || rec.NoDialogueRev != 0 {
+		t.Fatalf("expected no_dialogue fields cleared after naming: %+v", rec)
+	}
 }

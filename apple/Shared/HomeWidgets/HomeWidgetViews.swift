@@ -2,6 +2,7 @@
 import AppIntents
 import SwiftUI
 import WidgetKit
+import PersonaWire
 
 /// Persona's widgets: one widget, one job (docs/apple/home-widgets.md).
 enum HomeKind: String, CaseIterable, Codable, Sendable {
@@ -534,6 +535,13 @@ private struct HomeTodayWidget: View {
     }
 }
 
+private extension HomeSnapshot.Event {
+    /// Clamps malformed timestamps so formatting `start..<end` never traps (`EXC_BREAKPOINT`).
+    var clampedInterval: Range<Date> {
+        Date(timeIntervalSince1970: start)..<Date(timeIntervalSince1970: max(start, end))
+    }
+}
+
 /// An event: the coral bar, its title, its time.
 private struct HomeEventView: View {
     var event: HomeSnapshot.Event
@@ -548,7 +556,7 @@ private struct HomeEventView: View {
                     if event.allDay {
                         Text("All Day [Home Widgets]")
                     } else {
-                        Text(Date(timeIntervalSince1970: event.start)..<Date(timeIntervalSince1970: max(event.start, event.end)), format: .interval.hour().minute())
+                        Text(event.clampedInterval, format: .interval.hour().minute())
                     }
                 }
                 .font(HomeWidgetTokens.caption).lineLimit(1).homeInk(.secondary)
@@ -585,14 +593,14 @@ private struct HomeDayTimeline: View {
                     .offset(y: CGFloat(h - firstHour) * perHour - HomeWidgetTokens.gap)
                 }
                 ForEach(c.events.filter { !$0.allDay }, id: \.self) { e in
-                    let top = max(0, y(e.start)), bottom = min(geo.size.height, y(e.end))
+                    let top = max(0, y(e.start)), bottom = min(geo.size.height, y(max(e.start, e.end)))
                     // Tall enough for two lines: its title and its time; shorter (under about an hour): its title alone,
                     // on one line, never past the block (the block is at least that line tall).
                     let long = bottom - top >= HomeWidgetTokens.timelineLine * 2
                     VStack(alignment: .leading, spacing: 0) {
                         Text(verbatim: e.title).font(HomeWidgetTokens.captionStrong).lineLimit(1)
                         if long {
-                            Text(Date(timeIntervalSince1970: e.start)..<Date(timeIntervalSince1970: e.end), format: .interval.hour().minute())
+                            Text(e.clampedInterval, format: .interval.hour().minute())
                                 .font(HomeWidgetTokens.caption).lineLimit(1).opacity(0.8)
                         }
                     }
@@ -855,7 +863,7 @@ private struct HomeUsageWidget: View {
     private var tokensHero: some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 0) {
-                HomeHero(text: homeShort(usage.tokensToday), font: HomeWidgetTokens.heroMedium)
+                HomeHero(text: TokenFormat.count(usage.tokensToday), font: HomeWidgetTokens.heroMedium)
                 Text("Tokens Today [Home Widgets]").font(HomeWidgetTokens.captionStrong).homeInk(.secondary)
             }
             Spacer()
@@ -1055,7 +1063,7 @@ private struct HomeComputerRing: View {
 
     var body: some View {
         let state = computerState(machine)
-        let spoken = [machine.name, state.words, machine.online ? machine.load.map { interfaceText("Load \($0)% [Home Widgets]") } : nil] // perf-ok: drawn once per timeline entry, in the widget extension
+        let spoken = [machine.name, state.words, machine.online ? machine.load.map { interfaceText("Load \(FleetText.perCore(percent: $0)) per core") } : nil] // perf-ok: drawn once per timeline entry, in the widget extension
             .compactMap { $0 }.joined(separator: ", ")
         VStack(spacing: HomeWidgetTokens.tight) {
             ZStack {
@@ -1094,7 +1102,11 @@ private struct HomeComputerLine: View {
                 }
                 .font(HomeWidgetTokens.caption).lineLimit(1)
                 if machine.online, let load = machine.load {
-                    Text("Load \(load)% [Home Widgets]").font(HomeWidgetTokens.caption).lineLimit(1).homeInk(.tertiary)
+                    // Load per core, as Machines writes it: "Load 110%" read as CPU use (#12519). The ring beside it is the
+                    // load and VoiceOver says "Load 0.5 per core", so the line is the figure and its unit ("0.5 per core"):
+                    // with "Load" too, half a standard iPhone's large widget shrank it below 0.8 in Japanese.
+                    Text("\(FleetText.perCore(percent: load)) per core").font(HomeWidgetTokens.caption).lineLimit(1)
+                        .minimumScaleFactor(HomeWidgetTokens.nameMinScale).homeInk(.tertiary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1112,6 +1124,9 @@ private struct HomeRecordWidget: View {
     var pictures: HomeFacePictures?
 
     private var recording: HomeSnapshot.Recording? { c.snapshot.recording }
+    /// Nothing records and the hub's recording module is off (#15214): no start is offered, the widget only says so and
+    /// a tap opens the app (the widget's own link). A recording that runs keeps its Stop.
+    private var off: Bool { recording == nil && !c.snapshot.offersRecordingStart }
 
     var body: some View {
         if family == .systemSmall {
@@ -1119,7 +1134,7 @@ private struct HomeRecordWidget: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HomeHeader(title: HomeKind.record.title, color: HomeWidgetTokens.recording, mood: recording == nil ? nil : .working, pictures: pictures)
                     Spacer(minLength: 0)
-                    HomeRecordDisc(side: HomeWidgetTokens.recordHero * (recording == nil ? 0.82 : 0.6), recording: recording != nil)
+                    HomeRecordDisc(side: HomeWidgetTokens.recordHero * (recording == nil ? 0.82 : 0.6), recording: recording != nil, off: off)
                     Spacer(minLength: 0)
                     words(lines: 1)
                 }
@@ -1128,10 +1143,10 @@ private struct HomeRecordWidget: View {
         } else {
             button {
                 HStack(spacing: HomeWidgetTokens.halves) {
-                    HomeRecordDisc(side: HomeWidgetTokens.recordMedium, recording: recording != nil)
+                    HomeRecordDisc(side: HomeWidgetTokens.recordMedium, recording: recording != nil, off: off)
                     VStack(alignment: .leading, spacing: HomeWidgetTokens.tight) {
                         words(lines: 2)
-                        if recording == nil {
+                        if recording == nil, !off {
                             Text("Audio stays on this iPhone; the transcript goes to Knowledge. [Home Widgets]")
                                 .font(HomeWidgetTokens.caption).lineLimit(2).homeInk(.tertiary)
                         }
@@ -1146,6 +1161,8 @@ private struct HomeRecordWidget: View {
     @ViewBuilder private func button<Label: View>(@ViewBuilder label: () -> Label) -> some View {
         if let recording {
             Button(intent: StopRecordingIntent(recordingID: recording.id), label: label).buttonStyle(.plain)
+        } else if off {
+            label() // no button: nothing would start
         } else {
             Button(intent: StartMeetingRecordingIntent(), label: label).buttonStyle(.plain)
         }
@@ -1158,6 +1175,8 @@ private struct HomeRecordWidget: View {
                     .font(HomeWidgetTokens.heroSmall).monospacedDigit().homeTone(HomeWidgetTokens.recording)
                 Text(verbatim: recording.title).font(HomeWidgetTokens.headline).lineLimit(lines).homeInk(.primary)
                 Text("Tap to stop [Home Widgets]").font(HomeWidgetTokens.caption).homeInk(.secondary)
+            } else if off {
+                Text("Meeting recording is off on this hub.").font(HomeWidgetTokens.caption).lineLimit(lines + 2).homeInk(.secondary)
             } else {
                 Text("Record a Meeting [Home Widgets]").font(HomeWidgetTokens.headline).lineLimit(1).homeInk(.primary)
                 if let now = c.eventNow {
@@ -1174,12 +1193,14 @@ private struct HomeRecordWidget: View {
 private struct HomeRecordDisc: View {
     var side: CGFloat
     var recording: Bool
+    /// The hub's recording module is off: the same mark without the recording red, and not named as a button.
+    var off = false
     @Environment(\.widgetRenderingMode) private var mode
 
     var body: some View {
         let full = mode == .fullColor
         ZStack {
-            Circle().fill(full ? HomeWidgetTokens.recordButton : .white)
+            Circle().fill(full ? (off ? AnyShapeStyle(.tertiary) : AnyShapeStyle(HomeWidgetTokens.recordButton)) : AnyShapeStyle(.white))
             HomeWidgetTokens.symbol(recording ? HomeWidgetTokens.stopSymbol : HomeWidgetTokens.recordSymbol)
                 .font(.system(size: side * 0.4, weight: .bold))
                 .foregroundStyle(full ? Color.white : Color.black)
@@ -1188,7 +1209,8 @@ private struct HomeRecordDisc: View {
         .compositingGroup()
         .frame(width: side, height: side)
         .homeAccent()
-        .accessibilityLabel(Text(recording ? "Stop Recording [Home Widgets]" : "Record a Meeting [Home Widgets]"))
+        .accessibilityLabel(off ? Text("Meeting recording is off on this hub.")
+                            : Text(recording ? "Stop Recording [Home Widgets]" : "Record a Meeting [Home Widgets]"))
     }
 }
 
@@ -1518,13 +1540,22 @@ struct HomeLockView: View {
             Gauge(value: min(1, Double(steps) / Double(avg))) { HomeWidgetTokens.symbol(symbol) } currentValueLabel: { Text(verbatim: homeSteps(steps)).minimumScaleFactor(HomeWidgetTokens.heroMinScale) }
                 .gaugeStyle(.accessoryCircular).privacySensitive()
         case .record:
-            Button(intent: StartMeetingRecordingIntent()) {
+            if c.snapshot.offersRecordingStart {
+                Button(intent: StartMeetingRecordingIntent()) {
+                    ZStack {
+                        AccessoryWidgetBackground()
+                        HomeWidgetTokens.symbol(symbol).font(HomeWidgetTokens.recordMarkLock).homeAccent()
+                    }
+                }
+                .buttonStyle(.plain)
+            } else {
+                // The hub's recording module is off (#15214): the mark, dimmed, and no button.
                 ZStack {
                     AccessoryWidgetBackground()
-                    HomeWidgetTokens.symbol(symbol).font(HomeWidgetTokens.recordMarkLock).homeAccent()
+                    HomeWidgetTokens.symbol(symbol).font(HomeWidgetTokens.recordMarkLock).foregroundStyle(.secondary)
                 }
+                .accessibilityLabel(Text("Meeting recording is off on this hub."))
             }
-            .buttonStyle(.plain)
         case .today:
             ZStack {
                 AccessoryWidgetBackground()
@@ -1559,11 +1590,13 @@ struct HomeLockView: View {
         HStack(spacing: HomeWidgetTokens.gap) {
             if kind == .agents {
                 HomeFace(size: HomeWidgetTokens.faceLock, mood: c.mood(.agents), pictures: entry.pictures)
-            } else if kind == .record {
+            } else if kind == .record, c.snapshot.offersRecordingStart {
                 Button(intent: StartMeetingRecordingIntent()) {
                     HomeWidgetTokens.symbol(symbol).font(HomeWidgetTokens.recordMarkLock).homeAccent()
                 }
                 .buttonStyle(.plain)
+            } else if kind == .record {
+                HomeWidgetTokens.symbol(symbol).font(HomeWidgetTokens.recordMarkLock).foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 0) {
                 Text(verbatim: lockTitle).font(HomeWidgetTokens.lockTitle).lineLimit(1).homeAccent()
@@ -1587,10 +1620,12 @@ struct HomeLockView: View {
         case .todos:
             return interfaceText("\(c.snapshot.todos?.count ?? 0) to-dos today [Home Widgets]") // perf-ok: drawn once per timeline entry, in the widget extension
         case .usage:
-            return c.accounts.first?.name ?? interfaceText("\(homeShort(c.snapshot.usage?.tokensToday ?? 0)) tokens today [Home Widgets]") // perf-ok: drawn once per timeline entry, in the widget extension
+            return c.accounts.first?.name ?? interfaceText("\(TokenFormat.count(c.snapshot.usage?.tokensToday ?? 0)) tokens today [Home Widgets]") // perf-ok: drawn once per timeline entry, in the widget extension
         case .computers:
             return interfaceText("\(c.machines.filter(\.online).count) of \(c.machines.count) online [Home Widgets]") // perf-ok: drawn once per timeline entry, in the widget extension
         case .record:
+            // The hub's recording module is off (#15214): the page's name, not a start.
+            guard c.snapshot.offersRecordingStart else { return interfaceText("Record [Home Widgets]") } // perf-ok: drawn once per timeline entry, in the widget extension
             return interfaceText("Record a Meeting [Home Widgets]") // perf-ok: drawn once per timeline entry, in the widget extension
         case .health:
             return interfaceText("\(c.snapshot.health?.steps ?? 0) steps [Home Widgets]") // perf-ok: drawn once per timeline entry, in the widget extension
@@ -1614,6 +1649,7 @@ struct HomeLockView: View {
         case .computers:
             return c.machines.prefix(2).map { $0.name + " · " + computerState($0).words }
         case .record:
+            guard c.snapshot.offersRecordingStart else { return [interfaceText("Off on this hub")] } // perf-ok: drawn once per timeline entry, in the widget extension
             return c.eventNow.map { [interfaceText("Named “\($0.title)” [Home Widgets]")] } ?? [] // perf-ok: drawn once per timeline entry, in the widget extension
         case .health:
             guard let hrs = c.snapshot.health?.sleepHours else { return [] }

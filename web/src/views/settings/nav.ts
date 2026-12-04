@@ -2,31 +2,28 @@
 // categories are in the left sidebar and /settings is "General"; phone width, /settings is the list (as on iOS), a category is
 // /settings?tab=… pushed over it, and Back goes back to the list. An item's page (an extension, a channel, a connector) is
 // pushed over its category's page the same way at any width, so Back steps out of it one level (#2800).
-import { enabledSettingsTabs, registeredModules } from "../../core/module-host";
+import { enabledModelsPageAnchors, registeredModules } from "../../core/module-host";
+import { enabledSettingsTabs } from "../../core/module-settings";
 import { t } from "../../i18n";
 import { settingsTab } from "../../lib/channels";
 import type { IconName } from "../../ui/icons";
-import { SUB } from "./href";
+import { AGENT_KINDS, SUB } from "../../lib/settings-href";
+import type { AgentTab, CoreTab, SettingsSection, Tab } from "../../lib/settings-href";
+import { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
 import {
-  integrationsToLegacy,
+  integrationManager,
   isLegacyIntegrationTab,
-  legacyToIntegrations,
   parseSettingsPath,
-  type IntegrationFilter,
+  readIntegrationsAddress,
+  type IntegrationsRoute,
 } from "./integrations-route";
 
-export { settingsHref } from "./href";
+export { AGENT_KINDS, settingsHref } from "../../lib/settings-href";
+export type { AgentTab, CoreTab, ModuleTab, SettingsSection, Tab } from "../../lib/settings-href";
+export { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
 
-export type CoreTab = "general" | "persona" | "prompts" | "notifications" | "models" | "agents" | "integrations" | "channels" | "connectors" | "sources" | "extensions" | "shortcuts" | "advanced" | "devices" | "hub" | "managers" | "knowledge" | "avatar" | "labs";
-/** A feature module's category (core/module-host.ts `settingsTabs`): its key, never a core one. */
-export type ModuleTab = string & { readonly moduleTab?: never };
-/** A category: one of the core's, or an enabled module's. */
-export type Tab = CoreTab | ModuleTab;
 /** The core's categories (core/module-host.ts CORE_SETTINGS_TABS names the same; nav.test.ts keeps them in step). */
-export const TABS: CoreTab[] = ["general", "persona", "prompts", "notifications", "models", "agents", "integrations", "channels", "connectors", "sources", "extensions", "shortcuts", "advanced", "devices", "hub", "managers", "knowledge", "avatar", "labs"];
-export const AGENT_KINDS = ["claude", "codex", "agy", "omp", "grok"] as const;
-export type AgentTab = (typeof AGENT_KINDS)[number];
-export type SettingsSection = "providers" | "model-config" | "translation" | AgentTab;
+export const TABS: CoreTab[] = ["general", "appearance", "messaging", "persona", "prompts", "notifications", "models", "agents", "integrations", "channels", "connectors", "sources", "extensions", "shortcuts", "advanced", "devices", "hub", "managers", "knowledge", "avatar", "labs"];
 /** A host-owned secondary page, not a connector ID. */
 export const SENT_SUB = "-sent";
 
@@ -44,9 +41,32 @@ const LEGACY_TABS: Record<string, { tab: Tab; section: SettingsSection | null }>
   sent: { tab: "connectors", section: null },
 };
 
+const LEGACY_APPEARANCE_ANCHORS = new Set([
+  "appearance",
+  "theme",
+  "text-size",
+  "surface-style",
+  "glass-translucency",
+  "theme-color",
+  "extension-theme",
+  "typography",
+  "font",
+  "icons-nav",
+  "agent-icon-backdrop",
+  "agent-engine-badge",
+  "sidebar-icons",
+  "phone-nav",
+  "turn-loading",
+  "turn-loading-icon",
+  "turn-loading-surface",
+  "conversation-topics-bar",
+]);
+
 // `hint`: one short line under the category on the phone's list (#3636), so what it holds is clear without opening it.
 export const TAB_INFO: Record<CoreTab, { label: string; icon: IconName; hint: string }> = {
   general: { label: t("settings-nav.tab_general"), icon: "gear", hint: t("settings-nav.hint_general") },
+  appearance: { label: t("settings-nav.tab_appearance"), icon: "sun", hint: t("settings-nav.hint_appearance") },
+  messaging: { label: t("settings-nav.tab_messaging"), icon: "send", hint: t("settings-nav.hint_messaging") },
   persona: { label: t("settings-nav.tab_profile"), icon: "spark", hint: t("settings-nav.hint_persona") },
   avatar: { label: t("settings.avatar"), icon: "smile", hint: t("settings-nav.hint_avatar") },
   // the user's own "/" prompts, this assistant's (#7329, SavedPrompts.tsx)
@@ -81,15 +101,23 @@ export const TAB_INFO: Record<CoreTab, { label: string; icon: IconName; hint: st
 export type NavGroup = "assistant" | "device" | "hub" | "labs";
 export const NAV_GROUPS: { key: NavGroup; tabs: CoreTab[] }[] = [
   { key: "assistant", tabs: ["models", "persona", "prompts", "integrations", "channels", "connectors", "sources", "extensions", "knowledge", "agents"] },
-  { key: "device", tabs: ["general", "notifications", "shortcuts", "advanced"] },
-  { key: "hub", tabs: ["hub", "managers", "avatar", "devices"] },
+  { key: "device", tabs: ["general", "appearance", "messaging", "notifications", "shortcuts", "advanced"] },
+  { key: "hub", tabs: ["hub", "avatar"] },
   { key: "labs", tabs: ["labs"] },
 ];
+
+/** Hub-wide pages reached from Advanced, with their original category URLs and search entries. */
+export const ADVANCED_HUB_TABS: readonly CoreTab[] = ["managers", "devices"];
+export const isAdvancedHubTab = (tab: Tab) => ADVANCED_HUB_TABS.some(k => k === tab);
 
 export const isCoreTab = (k: string): k is CoreTab => (TABS as string[]).includes(k);
 
 /** Whether a key is an enabled module's category. */
 export const isModuleTab = (k: string): boolean => !isCoreTab(k) && enabledSettingsTabs().some((m) => m.key === k);
+
+/** Whether a key is an enabled module's assistant-scoped Settings category. */
+export const isAssistantModuleTab = (k: string): boolean =>
+  !isCoreTab(k) && enabledSettingsTabs().some((m) => m.key === k && m.group === "assistant");
 
 /** A category's words and icon: the core's own, or what its module's descriptor says (read even while the module is
  *  off, for a page left open as it goes). */
@@ -101,39 +129,25 @@ export function tabInfo(k: Tab): { label: string; icon: IconName; hint: string }
 
 /** NAV_GROUPS with the enabled modules' categories, each after its group's own.
  *  When `integrationsV2` is false (default), hides `integrations` so legacy tabs stay unchanged.
- *  When `integrationsV2` is true, collapses `channels`, `connectors`, and `extensions` into `integrations`. */
+ *  When `integrationsV2` is true, collapses `channels`, `connectors`, `extensions`, and `sources` into `integrations`. */
 export function navGroups(integrationsV2 = false): { key: NavGroup; tabs: Tab[] }[] {
   const extra = enabledSettingsTabs();
+  const unifiedVisible = INTEGRATIONS_SETTINGS_REGISTRATION.isVisible({ integrationsV2 });
   return NAV_GROUPS.map((g) => {
     const coreTabs = g.tabs.filter((k) =>
-      integrationsV2 ? !isLegacyIntegrationTab(k) : k !== "integrations",
+      unifiedVisible ? !isLegacyIntegrationTab(k) : k !== INTEGRATIONS_SETTINGS_REGISTRATION.id,
     );
     const modTabs = extra.filter((m) => m.group === g.key).map((m) => m.key);
     return { key: g.key, tabs: modTabs.length ? [...coreTabs, ...modTabs] : coreTabs };
   });
 }
 
-/** Resolves a Settings tab+sub target for the active `integrations_v2` mode. */
-export function resolveSettingsTarget(
-  tab: Tab,
-  sub: string | null,
-  integrationsV2: boolean,
-  filter?: string | null,
-): { tab: Tab; sub: string | null; filter?: IntegrationFilter } {
-  if (integrationsV2 && isLegacyIntegrationTab(tab)) {
-    const mapped = legacyToIntegrations(tab, sub);
-    return { tab: "integrations", sub: mapped.sub, ...(mapped.filter ? { filter: mapped.filter } : {}) };
-  }
-  if (!integrationsV2 && tab === "integrations") {
-    const mapped = integrationsToLegacy(sub, filter);
-    return { tab: mapped.tab, sub: mapped.sub };
-  }
-  return { tab, sub };
-}
-
 /** The current assistant's group: its pages follow the pick, and an item opened in one goes back to its list when the
  *  pick changes (an item is one assistant's). */
 export const ASSISTANT_TABS: ReadonlySet<Tab> = new Set<Tab>(NAV_GROUPS[0].tabs);
+
+/** Core assistant-group tabs plus any enabled module tab registered under group `"assistant"`. */
+export const isAssistantGroupTab = (k: Tab): boolean => ASSISTANT_TABS.has(k) || isAssistantModuleTab(k);
 
 /** The category and item a URL's query names; `tab` is null when it names none (the phone's list). */
 export function settingsAt(search: string, hash = ""): { tab: Tab | null; sub: string | null; section: SettingsSection | null } {
@@ -141,10 +155,11 @@ export function settingsAt(search: string, hash = ""): { tab: Tab | null; sub: s
   const old = settingsTab(q.get("tab"));
   const legacy = old ? LEGACY_TABS[old] : undefined;
   const t = (legacy?.tab ?? old) as Tab;
-  if (!isCoreTab(t)) return isModuleTab(t) ? { tab: t, sub: null, section: null } : { tab: null, sub: null, section: null };
+  if (!isCoreTab(t)) return isModuleTab(t) ? { tab: t, sub: null, section: null } : { tab: null, sub: null, section: sectionOfHash(hash, "general") };
   const param = SUB[t];
   // ?tab=plugins&plugin=<id>: a link from before #1845
-  const sub = old === "sent" ? SENT_SUB : param ? (q.get(param) ?? (t === "extensions" ? q.get("plugin") : null)) : null;
+  const requested = old === "sent" ? SENT_SUB : param ? (q.get(param) ?? (t === "extensions" ? q.get("plugin") : null)) : null;
+  const sub = t === "hub" && requested !== "recovery" ? null : requested;
   if (t === "extensions" && sub === "-channels") return { tab: "channels", sub: null, section: null };
   if (t === "extensions" && sub?.startsWith("-channels/")) return { tab: "channels", sub: sub.slice("-channels/".length), section: null };
   const section = legacy?.section ?? sectionOfHash(hash, t);
@@ -152,7 +167,7 @@ export function settingsAt(search: string, hash = ""): { tab: Tab | null; sub: s
 }
 
 /** Replace a legacy category URL (or path-based settings route) in place, retaining provider and manager parameters.
- *  Also performs bidirectional redirection between `integrations` and legacy `connectors`/`channels`/`extensions`
+ *  Also performs bidirectional redirection between `integrations` and legacy `connectors`/`channels`/`extensions`/`sources`
  *  according to `integrationsV2`. Pass `"loading"` while assistant state is still loading to avoid
  *  prematurely redirecting away from `/settings?tab=integrations`. */
 export function redirectLegacySettings(
@@ -160,7 +175,11 @@ export function redirectLegacySettings(
   hash: string,
   path = "/settings",
   integrationsV2: boolean | "loading" = false,
+  integration = readIntegrationsAddress(search, path),
 ): string | null {
+  if (integration?.route.view.kind === "unavailable") return null;
+  const redirected = INTEGRATIONS_SETTINGS_REGISTRATION.redirectAddress(search, hash, path, integrationsV2, integration);
+  if (redirected) return redirected;
   const q = new URLSearchParams(search);
   const pathRoute = parseSettingsPath(path);
   let changed = false;
@@ -171,6 +190,12 @@ export function redirectLegacySettings(
       const param = SUB[pathRoute.tab as Tab];
       if (param) q.set(param, pathRoute.sub);
     }
+    if (pathRoute.manager && !q.get("manager")) {
+      q.set("manager", pathRoute.manager);
+    }
+  } else if (path === "/settings/persona" || path === "/settings/persona/") {
+    changed = true;
+    q.set("tab", "persona");
   }
 
   const old = settingsTab(q.get("tab"));
@@ -187,7 +212,11 @@ export function redirectLegacySettings(
   }
 
   const currentTab = settingsTab(q.get("tab"));
-  if (currentTab === "extensions") {
+  const hashAnchor = hash.startsWith("#") ? hash.slice(1) : "";
+  if ((currentTab === "advanced" || currentTab === "general") && LEGACY_APPEARANCE_ANCHORS.has(hashAnchor)) {
+    changed = true;
+    q.set("tab", "appearance");
+  } else if (currentTab === "extensions") {
     const extSub = q.get("extension") ?? q.get("plugin");
     if (extSub === "-channels") {
       changed = true;
@@ -203,51 +232,27 @@ export function redirectLegacySettings(
     }
   }
 
-  const normalizedTab = settingsTab(q.get("tab"));
-  if (integrationsV2 === true && isLegacyIntegrationTab(normalizedTab)) {
+  const owner = integration && integrationManager(integration.route.scope);
+  if (owner && !q.get("manager")) {
     changed = true;
-    const param = SUB[normalizedTab];
-    const currentSub = param ? (q.get(param) ?? (normalizedTab === "extensions" ? q.get("plugin") : null)) : null;
-    const mapped = legacyToIntegrations(normalizedTab, currentSub);
-    q.set("tab", "integrations");
-    q.delete("channel");
-    q.delete("connector");
-    q.delete("extension");
-    q.delete("plugin");
-    q.delete("purpose");
-    if (mapped.sub) {
-      q.set("integration", mapped.sub);
-      q.delete("filter");
-    } else {
-      q.delete("integration");
-      if (mapped.filter && mapped.filter !== "all") q.set("filter", mapped.filter);
-      else q.delete("filter");
-    }
-  } else if (integrationsV2 === false && normalizedTab === "integrations") {
-    changed = true;
-    const mapped = integrationsToLegacy(q.get("integration"), q.get("filter"));
-    q.set("tab", mapped.tab);
-    q.delete("integration");
-    q.delete("filter");
-    q.delete("channel");
-    q.delete("connector");
-    q.delete("extension");
-    q.delete("plugin");
-    q.delete("purpose");
-    const targetParam = SUB[mapped.tab];
-    if (mapped.sub && targetParam) q.set(targetParam, mapped.sub);
+    q.set("manager", owner);
   }
 
   if (!changed) return null;
-  const frag = section ? `#settings-${section}` : hash;
+  const frag = section && section !== "repositories" && section !== "knowledge-items" ? `#settings-${section}` : hash;
   return `/settings?${q.toString()}${frag}`;
 }
 
 function sectionOfHash(hash: string, tab: Tab): SettingsSection | null {
+  if (tab === "persona" && hash === "#repositories") return "repositories";
+  if (tab === "knowledge" && hash === "#knowledge-items") return "knowledge-items";
   const section = hash.startsWith("#settings-") ? hash.slice("#settings-".length) : "";
-  if (tab === "models" && (section === "providers" || section === "model-config")) return section;
+  if (tab === "models") {
+    if (section === "providers" || section === "model-config" || section === "runtimes" || section === "execution-channels") return section;
+    if (section && enabledModelsPageAnchors().has(`settings-${section}`)) return section as SettingsSection;
+  }
   if (tab === "agents" && (AGENT_KINDS as readonly string[]).includes(section)) return section as AgentTab;
-  if (tab === "general" && section === "translation") return "translation";
+  if (tab === "general" && section === "translation") return section;
   return null;
 }
 
@@ -259,6 +264,16 @@ export const FROM_LIST = "personaSettingsList";
 export const FROM_SUB = "personaSettingsSub";
 
 const marker = (state: unknown, key: string): unknown => (state && typeof state === "object" ? (state as Record<string, unknown>)[key] : undefined);
+const INTEGRATION_PARENT = "integrationParent";
+
+export function integrationParent(state: unknown): IntegrationsRoute | null {
+  const parent = marker(state, INTEGRATION_PARENT) as Partial<IntegrationsRoute> | undefined;
+  return parent?.scope && parent.view && parent.filter ? parent as IntegrationsRoute : null;
+}
+
+export function integrationChildState(state: unknown, parent: IntegrationsRoute): Record<string, unknown> {
+  return { ...itemState(state), [INTEGRATION_PARENT]: parent };
+}
 
 export function openedFromList(state: unknown): boolean {
   return Boolean(marker(state, FROM_LIST));
@@ -285,11 +300,12 @@ export function categoryState(state: unknown): Record<string, unknown> | null {
   if (!openedFromList(state)) return null;
   const rest = { ...(state as Record<string, unknown>) };
   delete rest[FROM_SUB];
+  delete rest[INTEGRATION_PARENT];
   return rest;
 }
 
 /** Whether a category's item is a page one level below the category's page. A model purpose opens in a dialog, which
  *  Back closes only where it is a sheet (ui/atoms Dialog), so it stays on the category's entry. */
 export function itemIsPage(tab: Tab): boolean {
-  return tab === "channels" || tab === "connectors" || tab === "extensions" || tab === "integrations";
+  return tab === "channels" || tab === "connectors" || tab === "extensions" || tab === "integrations" || tab === "hub";
 }

@@ -25,6 +25,7 @@ import persona.core.hub.HttpHubSent
 import persona.core.hub.HttpMachineManagement
 import persona.core.hub.HttpAgentTriage
 import persona.core.hub.HttpKnowledgeSelection
+import persona.core.hub.HttpExecutionConfig
 import persona.core.hub.HttpModelConfiguration
 import persona.core.hub.HttpExtensionManagement
 import persona.core.hub.HttpProviderSetup
@@ -122,6 +123,9 @@ object MachineManagementModule {
         override suspend fun <T> withPinnedConnection(block: suspend KnowledgeSelection.() -> T): T =
             HttpKnowledgeSelection(runtime.connection()).block()
         override suspend fun candidates(source: String) = api().candidates(source)
+        // The interface gives sources() a null default for older fakes, but the production Hilt binding must
+        // forward it: without this override the shipped app silently keeps the legacy capability guess (K2b #16266).
+        override suspend fun sources() = api().sources()
         override suspend fun documents() = api().documents()
         override suspend fun document(id: String) = api().document(id)
     }
@@ -136,6 +140,19 @@ object MachineManagementModule {
         override suspend fun applyProfile(id: String) = api().applyProfile(id)
         override suspend fun rollbackProfile() = api().rollbackProfile()
         override suspend fun saveProfile(id: String, input: ModelProfileSaveInput) = api().saveProfile(id, input)
+        override suspend fun deactivateProfile() = api().deactivateProfile()
+        override suspend fun deleteProfile(id: String, revision: Long?) = api().deleteProfile(id, revision)
+        override suspend fun clearProfiles(revision: Long?) = api().clearProfiles(revision)
+    }
+
+    @Provides @Singleton fun execution(runtime: ConnectionRuntime): ExecutionConfig = object : ExecutionConfig {
+        private fun api() = HttpExecutionConfig(runtime.connection())
+        override suspend fun catalog(machine: String?) = api().catalog(machine)
+        override suspend fun validate(spec: ExecutionSpec, machine: String?) = api().validate(spec, machine)
+        override suspend fun channels() = api().channels()
+        override suspend fun saveChannel(config: ChannelConfig, revision: Long?) = api().saveChannel(config, revision)
+        override suspend fun deleteChannel(name: String, revision: Long?) = api().deleteChannel(name, revision)
+        override suspend fun rollbackChannels(revision: Long?) = api().rollbackChannels(revision)
     }
 
     // The setup checklist's main-conversation steps: the selected group's hub, while its hello says assistant_readiness.

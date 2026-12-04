@@ -1,33 +1,60 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { api, sessionHistoryNotFound, sessionPath } from "../../lib/api";
 import { validUserInputIndex, type UserInputIndex } from "../../lib/user-input-index";
 import { endPull, pullKey, pullWait, startPull } from "../../lib/pull-gate";
+import { onHubEvent } from "../../lib/store";
 
-export function useRevealedInputSeq(scope: string, oldestSeq: number | undefined): { seq: number | undefined; reveal: () => void } {
-  const [range, setRange] = useState<{ scope: string; oldest: number; revealed?: number } | null>(null);
-  useEffect(() => {
-    if (oldestSeq === undefined) return;
-    setRange((previous) => {
-      if (previous?.scope !== scope) return { scope, oldest: oldestSeq };
-      if (oldestSeq >= previous.oldest) return previous;
-      return { scope, oldest: oldestSeq, revealed: oldestSeq };
-    });
-  }, [scope, oldestSeq]);
-  const reveal = useCallback(() => {
-    if (oldestSeq === undefined) return;
-    setRange((previous) => previous?.scope === scope && previous.revealed === oldestSeq ? previous : { scope, oldest: oldestSeq, revealed: oldestSeq });
-  }, [scope, oldestSeq]);
-  return { seq: range?.scope === scope ? range.revealed : undefined, reveal };
+function sameStringList(a?: string[], b?: string[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameUserInputIndex(a: UserInputIndex, b: UserInputIndex): boolean {
+  if (a === b) return true;
+  if (a.total !== b.total || a.history !== b.history || Boolean(a.highlights_pending) !== Boolean(b.highlights_pending) || a.inputs.length !== b.inputs.length) {
+    return false;
+  }
+  for (let i = 0; i < a.inputs.length; i++) {
+    const x = a.inputs[i];
+    const y = b.inputs[i];
+    if (
+      x.id !== y.id || x.seq !== y.seq || x.preview !== y.preview || x.answer !== y.answer ||
+      x.attachments !== y.attachments || x.origin !== y.origin || x.changed_files !== y.changed_files ||
+      !sameStringList(x.marks, y.marks)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Separate lightweight metadata from transcript loading; never fetch older bodies for a hover or a scroll frame. */
-export function useUserInputs(mid: string, sid: string, history: string | undefined, newestInput: string | undefined, enabled: boolean, reload?: () => void): UserInputIndex | null {
-  const scope = `${mid}/${sid}/${history ?? ""}`;
+export function useUserInputs(mid: string, sid: string, history: string | undefined, newestInput: string | undefined, enabled: boolean, reload?: () => void, replaceEpoch?: number, highlights = false, includeBeforeClear = false) {
+  // Hard scope resets clear stale indexes/previews on conversation or history rewrites.
+  // Soft refreshes (timeline_highlights, assistant_starred, pending-card resolution) keep scope and
+  // current index intact while revalidating so NavRail never unmounts or flashes.
+  const [resetEpoch, resetScope] = useReducer((n: number) => n + 1, 0);
+  const [refreshSeq, refresh] = useReducer((n: number) => n + 1, 0);
+  const scope = JSON.stringify([mid, sid, history, replaceEpoch, resetEpoch, highlights, includeBeforeClear]);
   const scopeNow = useRef(scope);
   scopeNow.current = scope;
   const reloadNow = useRef(reload);
   reloadNow.current = reload;
-  const [state, setState] = useState<{ scope: string; index: UserInputIndex } | null>(null);
+  const historyChanged = useCallback(() => {
+    resetScope();
+    reloadNow.current?.();
+  }, []);
+  const [state, setState] = useState<{ scope: string; index: UserInputIndex | null } | null>(null);
+  useEffect(() => {
+    if (!enabled || !highlights) return;
+    const offStarred = onHubEvent("assistant_starred", () => refresh());
+    const offJudged = onHubEvent("timeline_highlights", (msg) => {
+      if (typeof msg.conversation === "string" && msg.conversation === sid) refresh();
+    });
+    return () => { offStarred(); offJudged(); };
+  }, [enabled, highlights, sid]);
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
@@ -50,17 +77,21 @@ export function useUserInputs(mid: string, sid: string, history: string | undefi
         return;
       }
       holding = true;
-      void api<unknown>(`${sessionPath(mid, sid)}/items?user_inputs=1&lazy_images=1`, { signal: ctl.signal }).then((index) => {
+      const url = highlights
+        ? `${sessionPath(mid, sid)}/items?user_inputs=1&meta_only=1&highlights=1`
+        : `${sessionPath(mid, sid)}/items?user_inputs=1&meta_only=1`;
+      void api<unknown>(url + (includeBeforeClear ? "&include_before_clear=1" : ""), { signal: ctl.signal }).then((index) => {
         if (!alive) return;
         if (!validUserInputIndex(index)) throw new Error("incomplete user input index");
         finish("ok");
         if (scopeNow.current !== scope) return;
         if (history && index.history && index.history !== history) {
           // A complete scan can discover a historical rewrite outside the tail. Refresh bodies before accepting it.
+          setState({ scope, index: null });
           reloadNow.current?.();
           return;
         }
-        setState({ scope, index });
+        setState((prev) => (prev && prev.scope === scope && prev.index && sameUserInputIndex(prev.index, index) ? prev : { scope, index }));
       }).catch((e: unknown) => {
         if (!alive) return;
         // Its computer says this history is gone for good only with a reason; a detail-only answer may recover (#11470).
@@ -76,6 +107,12 @@ export function useUserInputs(mid: string, sid: string, history: string | undefi
     };
     load();
     return () => { alive = false; finish("aborted"); ctl.abort(); window.clearTimeout(timer); };
-  }, [mid, sid, history, newestInput, enabled, scope]);
-  return enabled && state?.scope === scope ? state.index : null;
+  }, [mid, sid, history, newestInput, enabled, scope, highlights, includeBeforeClear, refreshSeq]);
+  return {
+    scope,
+    index: enabled && state?.scope === scope ? state.index : null,
+    invalidated: enabled && state?.scope === scope && state.index === null,
+    historyChanged,
+    refresh,
+  };
 }

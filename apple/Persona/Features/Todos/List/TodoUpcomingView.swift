@@ -73,14 +73,14 @@ nonisolated enum TodoUpcomingLayout {
     /// `fallback`.
     static func calendarState(_ view: TodoSummary?, fallback: TaskState) -> TaskState {
         guard let view else { return fallback }
-        if view.reason == TodoReason.failedStart { return .failed }
+        if view.reason == .failedStart { return .failed }
         switch view.phase {
-        case TodoPhase.needsYou: return .needsYou
-        case TodoPhase.working: return .working
-        case TodoPhase.waiting: return .waiting
-        case TodoPhase.ready: return .unread
-        case TodoPhase.done: return .done
-        default: return .notStarted
+        case .needsYou: return .needsYou
+        case .working: return .working
+        case .waiting: return .waiting
+        case .ready: return .unread
+        case .done: return .done
+        case .todo, .someday, .unknown: return .notStarted
         }
     }
 }
@@ -160,15 +160,15 @@ struct TodoPlaceEmptyState: View {
 /// Month, drag to reschedule) under its List | Calendar bar, drawing what Upcoming's list holds (open dated to-dos, not
 /// Someday: no "without a due date" to go to, no Show Done; `TodosListModel.upcomingItems`, worked out once per change),
 /// each coloured by the hub's view rather than by its sessions; what needs the owner elsewhere stays one line above it,
-/// the list's guard line. An empty slot opens the list's New To-Do at that day and hour (`add`), saved on the device
-/// first as the foot's + saves it, never the calendar's own sheet, which waits for the hub.
+/// the list's guard line. A finger held on an empty slot opens the list's New To-Do at that day and time (`add`), saved
+/// on the device first as the foot's + saves it, never the calendar's own sheet, which waits for the hub.
 struct TodoUpcomingCalendar: View {
     @Binding var asCalendar: Bool
     var model: TodosListModel
     /// The place's name, for its guard line.
     var place: String
     var showAll: () -> Void
-    /// New To-Do from an empty slot: its day, and its hour in Day and Week.
+    /// New To-Do from a finger held on an empty slot: its day, and its time in Day and Week.
     var add: (TodoCalendarSlot) -> Void
     var open: (String) -> Void
     @StoredValue("todos.calendar.mode") private var mode = TodoCalendarMode.week
@@ -188,7 +188,11 @@ struct TodoUpcomingCalendar: View {
             TodoCalendarView(todos: model.upcomingItems, mode: $mode, anchor: $anchor, open: open, showList: { asCalendar = false },
                              state: { item in
                                  TodoUpcomingLayout.calendarState(TodoStore.shared.views[item.id], fallback: item.isDone ? .done : .notStarted)
-                             }, add: add)
+                             }, add: add, tick: { item in
+                                 // the list's own tick and Undo; one someone works on opens, where Done asks first
+                                 let key = TodosListLayout.key(manager: item.manager, id: item.id)
+                                 if model.tick(of: key) == .askFirst { open(item.id) } else { model.tapTick(key) }
+                             })
         }
     }
 }

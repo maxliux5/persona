@@ -7,7 +7,10 @@ computers) and runs `persona-hub run` with a clean environment, so nothing of th
 PERSONA_HOME) is read. The hub starts the persona-manager beside it, as an installed hub does. Then it checks:
 
 - /api/v1/health answers ok, and an authenticated request (/api/v1/managers) is served;
-- the manager connects and says `modules: loaded none` (internal/assistant/modules.go);
+- the manager connects and says `modules: loaded none` (internal/assistant/modules.go), and the hub's hello still
+  carries the `modules` marker with no built-in module's `module.<id>` flag (a client-only flag such as
+  `module.glasses` may stay), which is the wire fact every client's hide-decision reads (#16243,
+  docs/architecture/core-and-modules.md "Hub flags");
 - every extension program a module provides (builtinext.AddProgram in server/internal/modules/all) is an unknown
   subcommand of personad and persona-manager (usage, exit 2), its built-in extension is not in /api/v1/extensions, and
   that extension's route (/api/v1/extensions/<id>/-/assistant-data) answers 404;
@@ -17,6 +20,11 @@ PERSONA_HOME) is read. The hub starts the persona-manager beside it, as an insta
   is not in /api/v1/connectors?all=1, and its route (/api/v1/connectors/<id>/auth) answers 404;
 - every built-in extension a connector module adds (MODULE_EXTENSIONS) is not in /api/v1/extensions, and the routes
   a module serves through its seam (MODULE_ROUTES: mail, recording) answer 404;
+- a module that is off keeps what the user has (#13430, docs/architecture/core-and-modules.md): two recordings a hub
+  with the recording module wrote (a meeting with its transcript and minutes, and one whose minutes were still to be
+  written) are in the knowledge base before the hub starts; without the module they are still listed, opened and
+  found by search through the knowledge base's own routes, the one in flight says `paused: module_off` in the
+  response only, and once the hub has stopped every file under recordings/ is byte for byte what it was;
 - SIGTERM stops the hub and the manager within the timeout, exit 0.
 
 --full runs the same against a default build and expects the opposite (every module loaded, the programs, extensions
@@ -125,6 +133,144 @@ MODULE_EXTENSIONS = {"imessageport": "imessage"}
 MODULE_ROUTES = {"mail": "/api/v1/mail/accounts", "recording": "/api/v1/recordings"}
 
 
+# The recordings the knowledge base holds before the hub starts
+# (server/internal/modules/recording/writers/recording_fixture_test.go writes them with the knowledge base and the
+# recording module's writers, as a hub with the recording module leaves them): a meeting with its transcript
+# and minutes, and one whose minutes were still to be written. KEPT_WORDS are found by search: a word of the transcript
+# and one of the minutes.
+KEPT_RECORDING, KEPT_PENDING = "6f1c2a3b-0000-4000-8000-00000000c0de", "6f1c2a3b-0000-4000-8000-00000000beef"
+# The first holds one photo (attachments/p1.jpg); the third is a hub-transcribed meeting in flight with two seconds of
+# audio held (attachments/audio/0.pcm), which no route serves: it is the module's own input, kept untouched.
+KEPT_AUDIO = "6f1c2a3b-0000-4000-8000-00000000a0d1"
+# A hub-transcribed meeting with timing "turn", speaker timeline, and synthetic names (Ada, Grace).
+KEPT_SPEAKERS = "6f1c2a3b-0000-4000-8000-000000005bea"
+KEPT_WORDS = ("quokka", "wombat")
+
+
+def seed_recordings(home, server=SERVER):
+    """Write the kept recordings into the knowledge base of the hub whose home is `home` (before it starts)."""
+    data = home / ".persona/data"
+    data.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, PERSONA_RECORDING_FIXTURE_DIR=str(data))
+    r = run(["go", "test", "-count=1", "-run", "^TestWriteRecordingFixture$", "./internal/modules/recording/writers/"], 600, cwd=server, env=env)
+    if r.returncode != 0:
+        raise Failed("writing the kept recordings: " + (r.stdout + r.stderr).strip()[-2000:])
+    check(recording_files(home), f"the fixture wrote no recording under {data}")
+
+
+def recording_files(home):
+    """Every file under the knowledge base's recordings/, by its path there: its bytes."""
+    root = home / ".persona/data/recordings"
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def files_changed(before, after):
+    """The paths whose bytes differ, appeared or went between two recording_files."""
+    return sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+
+
+def http_raw(url, token=None):
+    """http for a body that is not text: (status, headers, bytes)."""
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"} if token else {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+def http_method(method, url, token=None, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def kept_recordings(base, token, module_on, home=None):
+    """What the knowledge base's own routes answer for the kept recordings, as (check, ok, detail) rows: listed,
+    opened and found, with or without the recording module; `paused` only without it, on the one in flight."""
+    rows = []
+    state = "with" if module_on else "without"
+
+    def get(path):
+        status, body = http(base + path, token)
+        return status, (json.loads(body) if status == 200 else {})
+
+    status, body = get("/api/v1/kb/recordings")
+    paused = {i["id"]: i.get("paused", "") for i in body.get("items") or []}
+    want = {KEPT_RECORDING: "", KEPT_PENDING: "" if module_on else "module_off"}
+    rows.append((f"the stored recordings are listed {state} the module (GET /api/v1/kb/recordings)",
+                 status == 200 and all(i in paused for i in want), f"status {status}, ids {sorted(paused)}"))
+    rows.append((f"the list marks only the recording in flight as paused {state} the module",
+                 {i: paused.get(i) for i in want} == want, str(paused)))
+    status, body = get(f"/api/v1/kb/recordings/{KEPT_RECORDING}")
+    d = body.get("detail") or {}
+    rows.append((f"a stored recording opens with its transcript and minutes {state} the module",
+                 status == 200 and len(d.get("segments") or []) == 3 and KEPT_WORDS[1] in json.dumps(d.get("minutes"))
+                 and KEPT_WORDS[0] in d.get("recent", "") and "paused" not in d,
+                 f"status {status}, keys {sorted(d)}"))
+    status, body = get(f"/api/v1/kb/recordings/{KEPT_PENDING}")
+    d2 = body.get("detail") or {}
+    rows.append((f"the recording in flight opens and says paused={'(absent)' if module_on else 'module_off'} {state} the module",
+                 status == 200 and d2.get("paused", "") == want[KEPT_PENDING], f"status {status}, paused {d2.get('paused')!r}"))
+    for word in KEPT_WORDS:
+        status, body = get(f"/api/v1/kb-search?results=1&q={word}")
+        rows.append((f"search finds the stored recording by {word!r} {state} the module",
+                     status == 200 and KEPT_RECORDING in json.dumps(body), f"status {status}, {json.dumps(body)[:300]}"))
+    status, body = get(f"/api/v1/kb/recordings/{KEPT_SPEAKERS}")
+    ds = body.get("detail") or {}
+    sp = ds.get("speakers") or {}
+    sp_names = [p.get("name") for p in (sp.get("people") or []) if p.get("name")]
+    sp_segs = [sg.get("speaker") for sg in (ds.get("segments") or [])]
+    rows.append((f"a hub meeting with speakers keeps detail.speakers, names and segment speakers {state} the module",
+                 status == 200 and sp.get("state") == "ready" and sp_names == ["Ada", "Grace"]
+                 and sp_segs == ["s1", "s2", "s1"] and len(sp.get("spans") or []) == 3,
+                 f"status {status}, state {sp.get('state')!r}, names {sp_names}, segs {sp_segs}"))
+    if not module_on:
+        st_edit, _ = http_method("POST", f"{base}/api/v1/recordings/{KEPT_SPEAKERS}/speakers", token, {"rev": 0, "ops": []})
+        rows.append(("POST /api/v1/recordings/{id}/speakers answers 404 without the module", st_edit == 404, f"status {st_edit}"))
+        st_imp, _ = http_method("PUT", f"{base}/api/v1/recordings/{KEPT_SPEAKERS}/speakers/turns", token, {})
+        rows.append(("PUT /api/v1/recordings/{id}/speakers/turns answers 404 without the module", st_imp == 404, f"status {st_imp}"))
+    else:
+        st_imp, _ = http_method("PUT", f"{base}/api/v1/recordings/{KEPT_SPEAKERS}/speakers/turns", token, {})
+        rows.append(("PUT /api/v1/recordings/{id}/speakers/turns answers 404 with debug switch off", st_imp == 404, f"status {st_imp}"))
+    if home is not None:  # the stored photo, read back through the route: the file's bytes, with or without the module
+        files = recording_files(home)
+        stored = files.get(f"{KEPT_RECORDING}/attachments/p1.jpg")
+        status, headers, raw = http_raw(f"{base}/api/v1/recordings/{KEPT_RECORDING}/photos/1", token)
+        rows.append((f"a stored photo is served {state} the module, its bytes those of attachments/p1.jpg (GET /api/v1/recordings/{{id}}/photos/1)",
+                     stored is not None and status == 200 and raw == stored and headers.get("Content-Type") == "image/jpeg"
+                     and headers.get("X-Content-Type-Options") == "nosniff" and headers.get("Cache-Control") == "private, no-store",
+                     f"status {status}, {len(raw)} bytes of {len(stored or b'')}, {headers.get('Content-Type')}"))
+        status, _, _ = http_raw(f"{base}/api/v1/recordings/{KEPT_RECORDING}/photos/2", token)
+        rows.append((f"a photo that is not listed answers 404 {state} the module", status == 404, f"status {status}"))
+        chunk = files.get(f"{KEPT_AUDIO}/attachments/audio/0.pcm")
+        rows.append((f"the audio held for the recording in flight is on disk {state} the module (2 s of PCM, attachments/audio/0.pcm)",
+                     chunk is not None and len(chunk) == 4 * 16000, f"{len(chunk or b'')} bytes"))
+    return rows, d
+
+
+def check_kept(base, token, module_on, home=None):
+    """kept_recordings as the smoke's own checks; the opened recording's detail."""
+    deadline = time.monotonic() + 90  # the knowledge base opens with the manager's first use of it
+    while True:
+        rows, detail = kept_recordings(base, token, module_on, home)
+        if all(ok for _, ok, _ in rows) or time.monotonic() > deadline:
+            break
+        time.sleep(2)
+    for what, ok, detail_text in rows:
+        check(ok, f"{what}: {detail_text}")
+    return detail
+
+
 def module_connectors():
     """The always-registered connectors the built-in modules provide: <port>.Provide(…) in modules/all."""
     return by_module("internal/modules/all", r"\b(\w+port)\.Provide\(", ALWAYS_CONNECTORS)
@@ -138,6 +284,19 @@ def module_extensions():
 def module_ids():
     """Every built-in module's id: the directories of server/internal/modules with a module.json."""
     return sorted(p.parent.name for p in (SERVER / "internal/modules").glob("*/module.json"))
+
+
+def opt_in_ids():
+    """The opt-in modules (modapi.OptInModules): off on a new hub until the modules row's enabled list names them."""
+    src = (SERVER / "internal/modapi/modapi.go").read_text()
+    body = re.search(r"func OptInModules\(\) \[\]string \{\s*return \[\]string\{([^}]*)\}", src)
+    check(body, "no OptInModules list in internal/modapi/modapi.go")
+    return re.findall(r'"([a-z0-9-]+)"', body.group(1))
+
+
+def modules_row(off):
+    """The modules settings row that switches off exactly the ids in off: every opt-in module not in off is enabled."""
+    return {"disabled": off, "enabled": [i for i in opt_in_ids() if i not in off]}
 
 
 def free_port():
@@ -309,14 +468,14 @@ def observe(base, token):
 
 def expect(base, token, loaded, present, absent, programs, connectors, module_exts, flags=True):
     """Every module in present is there (loaded, its flag, programs' extensions and routes, connectors) and every one in
-    absent is not. flags: check the module.<id> flags (a core-only hub announces none)."""
+    absent is not. flags: check every built-in module's module.<id> flag (a core-only hub announces none of them, but
+    still announces the `modules` marker every client reads; docs/architecture/core-and-modules.md "Hub flags")."""
     features, extensions, listed = observe(base, token)
     for want, ids in ((True, present), (False, absent)):
         what = "missing" if want else "present"
         for id in ids:
             check((id in loaded) == want, f"module {id} {what} in the manager's modules: loaded {loaded}")
-            if flags:
-                check(("module." + id in features) == want, f"flag module.{id} {what} in the hub's features")
+            check(("module." + id in features) == want, f"flag module.{id} {what} in the hub's features")
         for name in flat(programs, ids):
             check((name in extensions) == want, f"extension {name} {what}: {sorted(extensions)}")
             status, _ = http(f"{base}/api/v1/extensions/{name}/-/assistant-data", token)
@@ -333,12 +492,20 @@ def expect(base, token, loaded, present, absent, programs, connectors, module_ex
                 check((status != 404) == want, f"{MODULE_ROUTES[id]} ({id}): {status}, want {'not ' if want else ''}404")
     if flags and (present or absent):
         check("modules" in features, "the hub's features lack the modules marker")
+    if not flags:
+        # A core-only hub has no built-in module, but it still publishes the marker every client's hide-decision needs
+        # (#16243; docs/architecture/core-and-modules.md "Hub flags"). A client-only flag (modapi.ClientModules, glasses)
+        # may stay; any built-in module's flag would mean the core loaded it.
+        check("modules" in features, "a core-only hub's features lack the modules marker, so clients cannot tell it serves no module")
+        stray = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") in set(absent))
+        check(not stray, f"a core-only hub announces built-in module flags it loaded no module for: {stray}")
 
 
 def set_modules_off(container, ids):
-    """Write the `modules` settings row ({"disabled": ids}; [] clears it) into every database of the container that
-    has the manager's settings table (the manager's own, or the hub's when it shares it)."""
-    value = json.dumps({"disabled": ids})
+    """Write the `modules` settings row that switches off exactly ids (modules_row; [] turns every module on, the
+    opt-in ones included) into every database of the container that has the manager's settings table (the manager's
+    own, or the hub's when it shares it)."""
+    value = json.dumps(modules_row(ids))
     dbs = run([DOCKER, "exec", container, "psql", "-U", "persona", "-d", "persona", "-Atc",
                "select datname from pg_database where not datistemplate"], 30).stdout.split()
     wrote = []
@@ -390,17 +557,22 @@ def main():
         database = postgres(container)
         port, token = free_port(), secrets.token_hex(24)
         write_hub_json(home, port, token, database)
+        seed_recordings(home)
+        stored = recording_files(home)
         base = f"http://127.0.0.1:{port}"
         hub = start_hub(bindir, home, work, log)
         loaded = wait_ready(hub, base, log, 0)
         print(f"hub healthy on 127.0.0.1:{port}, modules loaded: {', '.join(loaded) or 'none'}", flush=True)
         ids = module_ids()
         if default:
+            # a new hub: every module on but the opt-in ones (modapi.OptInModules), which wait for the enabled list
             check(loaded, "a default build's manager loaded no module")
-            expect(base, token, loaded, ids, [], programs, connectors, module_exts)
+            opt_in = opt_in_ids()
+            expect(base, token, loaded, [i for i in ids if i not in opt_in], opt_in, programs, connectors, module_exts)
         else:
             check(not loaded, f"a core-only manager loaded modules: {loaded}")
             expect(base, token, loaded, [], ids, programs, connectors, module_exts, flags=False)
+        opened = check_kept(base, token, "recording" in loaded, home)
         if off:
             rest = [i for i in ids if i not in off]
             for phase, disabled, present, absent in (("off", off, rest, off), ("on again", [], ids, [])):
@@ -409,19 +581,31 @@ def main():
                 hub = None
                 mark = len(log.read_text())
                 hub = start_hub(bindir, home, work, log)
+                if phase == "off":
+                    stored = recording_files(home)  # as the hub with every module left them
+                elif "recording" in off:
+                    changed = files_changed(stored, recording_files(home))
+                    check(not changed, f"files under recordings/ changed while the recording module was off: {changed}")
                 loaded = wait_ready(hub, base, log, mark)
                 expect(base, token, loaded, present, absent, programs, connectors, module_exts)
-                print(f"restarted with modules {json.dumps({'disabled': disabled})} (in {', '.join(dbs)}): "
+                again = check_kept(base, token, "recording" in loaded, home)
+                if "recording" in off:
+                    check(again == opened, f"the stored recording's detail differs ({phase}): {json.dumps(again)[:400]} / {json.dumps(opened)[:400]}")
+                print(f"restarted with modules {json.dumps(modules_row(disabled))} (in {', '.join(dbs)}): "
                       f"modules loaded: {', '.join(loaded) or 'none'}", flush=True)
         stop_hub(hub, bindir)
         hub = None
+        if not default:  # no module at all: nothing may have written under recordings/
+            changed = files_changed(stored, recording_files(home))
+            check(not changed, f"files under recordings/ changed on a hub without the recording module: {changed}")
         gone = off if off else ([] if a.full else ids)
         print(f"PASS {kind} smoke: built, hub healthy, modules loaded: {', '.join(loaded) or 'none'}, "
               f"absent{' then back' if off else ''}: {', '.join(gone) or 'none'} (module programs "
               f"{', '.join(flat(programs, gone)) or 'none'}, connectors {', '.join(flat(connectors, gone)) or 'none'}, "
               f"extensions {', '.join(flat(module_exts, gone)) or 'none'}, routes "
               f"{', '.join(MODULE_ROUTES[i] for i in gone if i in MODULE_ROUTES) or 'none'}), node commands "
-              f"{'present' if default else 'absent'} ({', '.join(flat(commands)) or 'none'}), clean shutdown "
+              f"{'present' if default else 'absent'} ({', '.join(flat(commands)) or 'none'}), stored recordings listed, "
+              f"opened and found{'' if a.full else ', files unchanged without the recording module'}, clean shutdown "
               f"({time.monotonic() - started:.0f}s)")
         return 0
     except (Failed, TimedOut) as e:

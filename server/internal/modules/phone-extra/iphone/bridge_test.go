@@ -8,9 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // fakeBridgeScript speaks the bridge's command line (its wire contract, #3451) well enough for these tests.
@@ -22,6 +25,10 @@ version) echo "0.0.0-test" ;;
 usb-list) echo '[{"udid":"00000000-TESTPHONE0001","name":"Test Phone","product_version":"26.1"}]' ;;
 pair)
   udid=$2; out=$4
+  # FAKE_PAIR_GATE=<file>: pairing waits until the file is there, so a test decides when a pair job may end.
+  if [ -n "$FAKE_PAIR_GATE" ]; then
+    while [ ! -e "$FAKE_PAIR_GATE" ]; do sleep 0.01; done
+  fi
   if [ -n "$FAKE_PAIR_FAIL" ]; then
     echo "diagnostics" >&2
     echo '{"v":1,"ok":false,"error":{"code":"trust_pending","message":"tap Trust on the phone"}}' >&2
@@ -297,43 +304,54 @@ func TestPairKeepsAddressAndCleansUpOnFailure(t *testing.T) {
 
 func TestPairJob(t *testing.T) {
 	m, _ := bridgeManager(t)
+	// The pairing ends only once the gate is there: a second job is refused while the first surely runs, rather than
+	// after reading its state, which the pairing could end behind before the second job starts (#16230).
+	gate := filepath.Join(t.TempDir(), "pair-gate")
+	t.Setenv("FAKE_PAIR_GATE", gate)
 	if err := m.StartPair(testUDID); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for m.Job().State == JobRunning {
-		if err := m.StartForget(testUDID); Code(err) != CodeBusy {
-			t.Fatalf("a second job: %v", err)
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("pair job still running")
-		}
-		<-time.After(10 * time.Millisecond)
+	if err := m.StartForget(testUDID); Code(err) != CodeBusy {
+		t.Fatalf("a second job: %v", err)
 	}
-	if j := m.Job(); j.State != JobDone || j.Kind != "pair" || j.UDID != testUDID {
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if j := waitJob(t, m); j.State != JobDone || j.Kind != "pair" || j.UDID != testUDID {
 		t.Fatalf("job = %+v", j)
 	}
-	// A phone that never trusts this computer: the job waits, saying so, until its time runs out.
+	if _, err := m.store.Load(testUDID); err != nil {
+		t.Fatalf("after pairing: %v", err)
+	}
+	// A phone that doesn't trust this computer yet: the job says so while it waits. It has no deadline to say it
+	// before, however long the bridge takes to answer; it is cancelled once it has (#16230).
+	t.Setenv("FAKE_PAIR_FAIL", "1")
+	if err := m.StartPair(testUDID); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { j := m.Job(); return j.Waiting == CodeTrustPending || j.State != JobRunning })
+	if j := m.Job(); j.State != JobRunning || j.Waiting != CodeTrustPending {
+		t.Fatalf("job = %+v, want it running and waiting for trust", j)
+	}
+	m.Cancel()
+	if j := waitJob(t, m); j.State != JobCancelled || j.Waiting != "" {
+		t.Fatalf("job = %+v", j)
+	}
+	// One that never trusts this computer: the job waits until its time runs out.
 	saved := pairTimeout
 	pairTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { pairTimeout = saved })
-	t.Setenv("FAKE_PAIR_FAIL", "1")
-	_ = m.StartPair(testUDID)
-	sawWaiting := false
-	for m.Job().State == JobRunning {
-		if m.Job().Waiting == CodeTrustPending {
-			sawWaiting = true
-		}
-		<-time.After(5 * time.Millisecond)
+	if err := m.StartPair(testUDID); err != nil {
+		t.Fatal(err)
 	}
-	if j := m.Job(); j.State != JobFailed || j.Code != "timeout" || j.Waiting != "" || !sawWaiting {
-		t.Fatalf("job = %+v (saw waiting %v)", j, sawWaiting)
+	if j := waitJob(t, m); j.State != JobFailed || j.Code != "timeout" || j.Waiting != "" {
+		t.Fatalf("job = %+v", j)
 	}
 	if err := m.StartForget(testUDID); err != nil {
 		t.Fatal(err)
 	}
-	for m.Job().State == JobRunning {
-		<-time.After(10 * time.Millisecond)
+	if j := waitJob(t, m); j.State != JobDone || j.Kind != "forget" {
+		t.Fatalf("job = %+v", j)
 	}
 	if _, err := m.store.Load(testUDID); err != ErrNotPaired {
 		t.Fatalf("after forget: %v", err)
@@ -706,4 +724,127 @@ func TestPairShowsDeveloperModeWhenItIsOff(t *testing.T) {
 	if rec, err := m.Pair(ctx, testUDID, nil); err != nil || rec.DeveloperMode == nil || *rec.DeveloperMode {
 		t.Fatalf("a bridge that can't show it: %+v, %v", rec, err)
 	}
+}
+
+func waitForPIDFile(t *testing.T, readyFile, pidFile string) int {
+	t.Helper()
+	waitFor(t, func() bool {
+		_, err := os.Stat(readyFile)
+		return err == nil
+	})
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read child pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("parse child pid %q: %v", raw, err)
+	}
+	t.Cleanup(func() { _ = osproc.Kill(pid) })
+	return pid
+}
+
+func waitForProcessDead(t *testing.T, pid int, within time.Duration) {
+	t.Helper()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.NewTimer(within)
+	defer deadline.Stop()
+	for osproc.Alive(pid) {
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			t.Fatalf("descendant process %d still alive after %s", pid, within)
+		}
+	}
+}
+
+func TestBridgeOneShotCancelStopsProcessGroupAndReturns(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell script to spawn a child holding stdout/stderr")
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	readyFile := filepath.Join(dir, "ready")
+	script := filepath.Join(dir, BridgeName)
+	body := "#!/bin/sh\n" +
+		"sleep 30 &\n" +
+		"echo $! > \"$PID_FILE\"\n" +
+		": > \"$READY_FILE\"\n" +
+		"wait\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PID_FILE", pidFile)
+	t.Setenv("READY_FILE", readyFile)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := (Bridge{Path: script}).Version(ctx)
+		errCh <- err
+	}()
+
+	childPID := waitForPIDFile(t, readyFile, pidFile)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Version err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Bridge.oneShot hung after context cancellation while descendant held pipes open")
+	}
+	waitForProcessDead(t, childPID, 2*time.Second)
+}
+
+func TestProcLinkExitDoesNotHangWhenChildHoldsStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell script to spawn a child holding stderr")
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	readyFile := filepath.Join(dir, "ready")
+	script := filepath.Join(dir, BridgeName)
+	body := "#!/bin/sh\n" +
+		"sleep 30 >/dev/null &\n" +
+		"echo $! > \"$PID_FILE\"\n" +
+		": > \"$READY_FILE\"\n" +
+		"echo '{\"event\":\"ready\",\"device\":{\"name\":\"Test Phone\"}}'\n" +
+		"IFS= read -r _\n" +
+		"echo '{\"event\":\"disconnected\",\"reason\":\"bye\"}'\n" +
+		"exit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PID_FILE", pidFile)
+	t.Setenv("READY_FILE", readyFile)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	link, _, err := (Bridge{Path: script}).Serve(ctx, Record{UDID: testUDID}, filepath.Join(dir, "rec"), Endpoint{Host: "127.0.0.1"})
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	defer link.Close()
+
+	childPID := waitForPIDFile(t, readyFile, pidFile)
+	if err := link.Send(ctx, []byte(`{"id":"1","op":"drop"}`)); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		for range link.Lines() {
+		}
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2500 * time.Millisecond):
+		t.Fatal("procLink.read hung in cmd.Wait after bridge exited while descendant held stderr open")
+	}
+	waitForProcessDead(t, childPID, 2*time.Second)
 }

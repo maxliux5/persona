@@ -3,7 +3,8 @@
 // countdowns, sample age and what the sidebar in views/UsageBars.tsx shows.
 import { useSyncExternalStore } from "react";
 import { formatDate, formatRelative, t as tr } from "../i18n";
-import { api, ApiError } from "./api";
+import { api, ApiError, credentialOwner, getToken, subscribeCredentialOwner } from "./api";
+import { USAGE_ALERT_DEFAULT, usageAlertAt } from "./sidebar-usage";
 
 export interface UsageWindow {
   label: string;
@@ -12,6 +13,12 @@ export interface UsageWindow {
   resets_at?: string;
   /** An allowance a provider keeps for one model next to the plan's own (#2595); absent for the plan's window. */
   model?: string;
+  /** Optional group heading from a usage extension; windows sharing a group render together under one heading. */
+  group?: string;
+  /** Optional row display name from a usage extension. */
+  title?: string;
+  /** Optional short remark under the window row from a usage extension. */
+  note?: string;
   /** Where scheduling stops using this window's account, 0-100; it can differ per account and per window. Absent
    *  when the hub (older, or no such rule) does not say: nothing is drawn then (#13173). */
   protect_percent?: number;
@@ -36,6 +43,11 @@ export interface UsageAccount {
   stale_at?: string;
   /** Where the numbers came from (#2595): an agent's files on one of the computers, and/or account-pool gateways by name. */
   local?: boolean;
+  /** Present only for values read from a saved Codex session. Older hubs omit the field. */
+  reading_source?: "rollout";
+  /** A local collector named this account's email or plan: the dialog asks GET /api/v1/usage/windows/details for them
+   *  (docs/server/usage-windows.md "Account details"). The values never enter this shared answer. */
+  has_account_details?: boolean;
   sources?: string[];
   /** The computers (by name) that read it (#1907); an older hub only says `local`. */
   machines?: string[];
@@ -52,8 +64,9 @@ export interface UsageAccount {
 export const SAMPLE_MAX_AGE_MS = 3 * 24 * 3600_000;
 /** From this used percentage a bar turns to the caution colour (kept for ultracode quota warnings). */
 export const WARN_PERCENT = 80;
-/** Remaining headroom thresholds (percentage points above protection reserve R): green >= 20, orange >= 5, red < 5. */
-export const REMAINING_OK_HEADROOM = 20;
+/** Remaining headroom thresholds (percentage points above protection reserve R): green from the alert level the user
+ *  chose (lib/sidebar-usage.ts, 20 by default), orange from 5, red below 5. */
+export const REMAINING_OK_HEADROOM = USAGE_ALERT_DEFAULT;
 export const REMAINING_WARN_HEADROOM = 5;
 const POLL_MS = 60_000;
 
@@ -73,14 +86,15 @@ export function protectReserve(protectPercent: number | undefined): number | nul
   return roundPct(100 - protectPercent);
 }
 
-/** Semantic tone from remaining percentage `r` and protection reserve `R` (0 when unprotected),
- *  classified by headroom `h = r - R`: green (--green) when h >= 20, orange (--orange) when 5 <= h < 20, red (--red) when h < 5. */
-export function remainingTone(remaining: number, reserve = 0): RemainingTone {
+/** Semantic tone from remaining percentage `r` and protection reserve `R` (0 when unprotected), classified by headroom
+ *  `h = r - R`: green (--green) when h >= the alert level `okAt` (the user's, 20 by default), orange (--orange) when
+ *  5 <= h < okAt, red (--red) when h < 5. A view drawing tones subscribes with useUsageAlertAt to follow a change. */
+export function remainingTone(remaining: number, reserve = 0, okAt = usageAlertAt()): RemainingTone {
   const r = Number.isFinite(remaining) ? remaining : 0;
   const R = Number.isFinite(reserve) && reserve > 0 ? reserve : 0;
   const h = roundPct(r - R);
   if (h < REMAINING_WARN_HEADROOM) return "red";
-  if (h < REMAINING_OK_HEADROOM) return "orange";
+  if (h < okAt) return "orange";
   return "green";
 }
 
@@ -94,21 +108,53 @@ export interface TightestWindow {
   paused: boolean;
 }
 
+function windowTightness(w: UsageWindow): TightestWindow {
+  const remaining = remainingPercent(w.used_percent);
+  const rawReserve = protectReserve(w.protect_percent);
+  const reserve = rawReserve ?? 0;
+  const headroom = roundPct(remaining - reserve);
+  const paused = rawReserve !== null && headroom <= 0;
+  return { remaining, reserve, headroom, paused };
+}
+
+function tightestOf(windows: readonly UsageWindow[]): TightestWindow {
+  let best = windowTightness(windows[0]);
+  for (let i = 1; i < windows.length; i++) {
+    const cur = windowTightness(windows[i]);
+    if (
+      cur.headroom < best.headroom ||
+      (cur.headroom === best.headroom && (cur.remaining < best.remaining || (cur.remaining === best.remaining && cur.paused && !best.paused)))
+    ) {
+      best = cur;
+    }
+  }
+  return best;
+}
+
 /** Most constrained window of an account by headroom `h = r - R` (smallest first, then smallest `r`).
- *  Per-model windows do not override plan windows while plan windows exist. */
+ *  Per-model windows do not override plan windows while plan windows exist. When an account has only
+ *  per-model pools (no plan windows), each pool is constrained by its own tightest window and the account
+ *  takes the pool with the most headroom so one exhausted model pool does not hide healthy sibling pools. */
 export function tightestRemaining(a: Pick<UsageAccount, "windows">): TightestWindow {
-  const plan = a.windows.filter((w) => !w.model);
-  const scope = plan.length ? plan : a.windows;
-  if (!scope.length) return { remaining: 100, reserve: 0, headroom: 100, paused: false };
+  if (!a.windows.length) return { remaining: 100, reserve: 0, headroom: 100, paused: false };
+  const plan = a.windows.filter((w) => !w.model?.trim());
+  if (plan.length) return tightestOf(plan);
+  const byModel = new Map<string, UsageWindow[]>();
+  for (const w of a.windows) {
+    const k = w.model!.trim().toLowerCase();
+    const list = byModel.get(k);
+    if (list) list.push(w);
+    else byModel.set(k, [w]);
+  }
   let best: TightestWindow | null = null;
-  for (const w of scope) {
-    const remaining = remainingPercent(w.used_percent);
-    const rawReserve = protectReserve(w.protect_percent);
-    const reserve = rawReserve ?? 0;
-    const headroom = roundPct(remaining - reserve);
-    const paused = rawReserve !== null && headroom <= 0;
-    if (!best || headroom < best.headroom || (headroom === best.headroom && remaining < best.remaining)) {
-      best = { remaining, reserve, headroom, paused };
+  for (const pool of byModel.values()) {
+    const cur = tightestOf(pool);
+    if (
+      !best ||
+      cur.headroom > best.headroom ||
+      (cur.headroom === best.headroom && (cur.remaining > best.remaining || (cur.remaining === best.remaining && !cur.paused && best.paused)))
+    ) {
+      best = cur;
     }
   }
   return best!;
@@ -188,10 +234,18 @@ export function isBalanceAccount(a: UsageAccount): boolean {
 }
 
 /** The used percentage of an account's fullest window. A per-model allowance does not count while the plan's own windows
- *  are there: one model running out is not the account running out. */
+ *  are there: one model running out is not the account running out. With only per-model pools, each pool uses its own
+ *  fullest window and the account takes the least-used pool. */
 export function fullest(a: UsageAccount): number {
-  const plan = a.windows.filter((w) => !w.model);
-  return (plan.length ? plan : a.windows).reduce((m, w) => Math.max(m, w.used_percent), 0);
+  const plan = a.windows.filter((w) => !w.model?.trim());
+  if (plan.length) return plan.reduce((m, w) => Math.max(m, w.used_percent), 0);
+  if (!a.windows.length) return 0;
+  const byModel = new Map<string, number>();
+  for (const w of a.windows) {
+    const k = w.model!.trim().toLowerCase();
+    byModel.set(k, Math.max(byModel.get(k) ?? 0, w.used_percent));
+  }
+  return Math.min(...byModel.values());
 }
 
 /** Where an account was seen, for people: the computers that read it by name (an older hub only says "a computer"),
@@ -201,18 +255,24 @@ export function sourceNames(a: UsageAccount): string[] {
   return [...machines, ...(a.sources ?? [])];
 }
 
-/** The plan to write beside the name, unless the name already says it ("Codex Pro" and plan "pro"). */
-export function planNote(a: UsageAccount): string {
-  const plan = (a.plan ?? "").trim();
-  return plan && !a.name.toLowerCase().includes(plan.toLowerCase()) ? plan : "";
-}
-
-export const windowKey = (w: UsageWindow) => `${w.label}:${w.window_minutes}:${w.model ?? ""}`;
+export const windowKey = (w: UsageWindow) =>
+  w.group || w.title
+    ? `${w.label}:${w.window_minutes}:${w.model ?? ""}:${w.group ?? ""}:${w.title ?? ""}`
+    : `${w.label}:${w.window_minutes}:${w.model ?? ""}`;
 
 /** The usage provider ID shared by older node samples, gateways and visibility settings. */
 export function canonicalUsageProvider(provider: string): string {
   const id = provider.trim().toLowerCase();
   return id === "agy" ? "antigravity" : id;
+}
+
+export function isHistoricalCodexReading(a: UsageAccount): boolean {
+  return a.reading_source === "rollout" && a.stale === true && canonicalUsageProvider(a.provider) === "codex";
+}
+
+/** The hub's public Codex row ID survives quota resets. Saved session readings can describe an unidentified source. */
+export function canAliasUsageAccount(a: UsageAccount): boolean {
+  return Boolean(a.id) && canonicalUsageProvider(a.provider) === "codex" && a.reading_source !== "rollout";
 }
 
 /** The sidebar takes the two accounts with lowest headroom `h = r - R`, with stale accounts last. Rank whole
@@ -232,12 +292,42 @@ export function topAccounts(accounts: UsageAccount[], n = 2): UsageAccount[] {
     .slice(0, n);
 }
 
-/** Browser-local storage key for user-pinned sidebar usage account IDs (#12418, display-only). */
+/** Browser-local storage key for user-pinned sidebar usage account/window IDs (#12418, #13870, display-only). */
 export const PINNED_USAGE_ACCOUNTS_KEY = "persona.usage.pinnedAccounts";
+
+const WINDOW_PIN_PREFIX = "window:";
+
+/** Stable pin ID for one specific usage window of an account in the sidebar strip (#13870). */
+export function usageWindowPinId(accountId: string, w: UsageWindow): string {
+  return `${WINDOW_PIN_PREFIX}${encodeURIComponent(accountId)}:${windowKey(w)}`;
+}
+
+/** Decode a window pin ID into its account ID and `windowKey`, or null for an account-level pin or malformed value. */
+export function parseUsageWindowPinId(id: string): { accountId: string; windowKey: string } | null {
+  if (!id.startsWith(WINDOW_PIN_PREFIX)) return null;
+  const rest = id.slice(WINDOW_PIN_PREFIX.length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return null;
+  const key = rest.slice(sep + 1);
+  if (!key) return null;
+  try {
+    const accountId = decodeURIComponent(rest.slice(0, sep));
+    return accountId ? { accountId, windowKey: key } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Concise account + optional model title for a pinned window row in the collapsed sidebar strip. */
+export function sidebarWindowTitle(account: Pick<UsageAccount, "name">, w: Pick<UsageWindow, "model">): string {
+  const model = (w.model ?? "").trim();
+  return model && account.name.toLowerCase() !== model.toLowerCase() ? `${account.name} · ${model}` : account.name;
+}
 
 const emptyPinned: readonly string[] = [];
 let pinnedRaw: string | null | undefined;
 let pinnedCache: readonly string[] = emptyPinned;
+let pinnedVolatile = false;
 const pinnedListeners = new Set<() => void>();
 let stopPinnedSync: (() => void) | undefined;
 
@@ -255,7 +345,7 @@ function normalizePinnedIds(ids: readonly unknown[]): string[] {
   return out;
 }
 
-/** Parse a stored pinned-account ID list, returning [] on missing or malformed values. */
+/** Parse a stored pinned-account/window ID list, returning [] on missing or malformed values. */
 export function parsePinnedUsageAccounts(raw: string | null): string[] {
   if (!raw) return [];
   try {
@@ -266,19 +356,22 @@ export function parsePinnedUsageAccounts(raw: string | null): string[] {
   }
 }
 
-function readPinnedRaw(): string | null {
+function readPinnedRaw(): { ok: true; value: string | null } | { ok: false } {
   try {
-    return typeof localStorage === "undefined" ? null : localStorage.getItem(PINNED_USAGE_ACCOUNTS_KEY);
+    if (typeof localStorage === "undefined") return { ok: false };
+    return { ok: true, value: localStorage.getItem(PINNED_USAGE_ACCOUNTS_KEY) };
   } catch {
-    return null;
+    return { ok: false };
   }
 }
 
 function getPinnedSnapshot(): readonly string[] {
-  const raw = readPinnedRaw();
-  if (raw === pinnedRaw) return pinnedCache;
-  pinnedRaw = raw;
-  const parsed = parsePinnedUsageAccounts(raw);
+  if (pinnedVolatile) return pinnedCache;
+  const res = readPinnedRaw();
+  if (!res.ok) return pinnedCache;
+  if (res.value === pinnedRaw) return pinnedCache;
+  pinnedRaw = res.value;
+  const parsed = parsePinnedUsageAccounts(res.value);
   pinnedCache = parsed.length ? parsed : emptyPinned;
   return pinnedCache;
 }
@@ -287,11 +380,12 @@ function notifyPinned(): void {
   for (const l of pinnedListeners) l();
 }
 
-/** Persist the user's chosen sidebar usage account IDs in this browser (display-only). */
+/** Persist the user's chosen sidebar usage account/window pin IDs in this browser (display-only). */
 export function setPinnedUsageAccounts(ids: readonly string[]): readonly string[] {
   const next = normalizePinnedIds(ids);
   const raw = next.length ? JSON.stringify(next) : null;
   let persisted = false;
+  let storageFailed = false;
   try {
     if (typeof localStorage !== "undefined") {
       if (raw) localStorage.setItem(PINNED_USAGE_ACCOUNTS_KEY, raw);
@@ -299,9 +393,11 @@ export function setPinnedUsageAccounts(ids: readonly string[]): readonly string[
       persisted = true;
     }
   } catch {
-    // storage unavailable: keep in-memory state for this tab
+    // storage unavailable: keep in-memory state for this tab without overwriting from stale storage
+    storageFailed = true;
   }
-  pinnedRaw = persisted ? raw : readPinnedRaw();
+  pinnedVolatile = !persisted && (next.length > 0 || storageFailed);
+  pinnedRaw = persisted ? raw : undefined;
   pinnedCache = next.length ? next : emptyPinned;
   notifyPinned();
   return pinnedCache;
@@ -320,7 +416,10 @@ function subscribePinned(listener: () => void) {
   pinnedListeners.add(listener);
   if (!stopPinnedSync && typeof addEventListener === "function") {
     const onStorage = (e: StorageEvent) => {
-      if (e.key === null || e.key === PINNED_USAGE_ACCOUNTS_KEY) notifyPinned();
+      if ((e.key === null || e.key === PINNED_USAGE_ACCOUNTS_KEY) && !pinnedVolatile) {
+        const res = readPinnedRaw();
+        if (res.ok && res.value !== pinnedRaw) notifyPinned();
+      }
     };
     addEventListener("storage", onStorage);
     stopPinnedSync = () => removeEventListener("storage", onStorage);
@@ -334,7 +433,7 @@ function subscribePinned(listener: () => void) {
   };
 }
 
-/** Browser-local pinned account IDs for the collapsed sidebar usage strip. */
+/** Browser-local pinned account/window IDs for the collapsed sidebar usage strip. */
 export function usePinnedUsageAccounts(): readonly string[] {
   return useSyncExternalStore(subscribePinned, getPinnedSnapshot, getPinnedSnapshot);
 }
@@ -344,111 +443,105 @@ export function isPinnableUsageAccount(a: UsageAccount): boolean {
   return isBalanceAccount(a) || a.windows.length > 0;
 }
 
-/** Choose which live accounts appear in the collapsed sidebar strip:
- *  when pinned IDs match at least one live pinnable account, show those matched accounts in pinned order;
- *  otherwise fall back to the default automatic ranking (`topAccounts(live)` and live balance accounts). */
-export function selectSidebarUsageAccounts(
-  live: UsageAccount[],
+export type SidebarUsageItem =
+  | { kind: "account"; key: string; account: UsageAccount }
+  | { kind: "window"; key: string; account: UsageAccount; window: UsageWindow }
+  | { kind: "balance"; key: string; account: UsageAccount };
+
+/** Choose which live accounts or specific usage windows appear in the collapsed sidebar strip:
+ *  when pinned IDs match at least one live pinnable account or window, show those matched items in pinned order;
+ *  otherwise fall back to the default automatic ranking (`topAccounts(live)` followed by live balance accounts). */
+export function selectSidebarUsageItems(
+  readings: UsageAccount[],
   pinnedIds: readonly string[],
-): { bars: UsageAccount[]; balances: UsageAccount[]; custom: boolean } {
+  attentionOnly = false,
+): { items: SidebarUsageItem[]; custom: boolean } {
+  const live = readings.filter((a) => !isHistoricalCodexReading(a));
   if (pinnedIds.length > 0) {
     const byId = new Map(live.map((a) => [a.id, a]));
-    const matched: UsageAccount[] = [];
+    const items: SidebarUsageItem[] = [];
     for (const id of pinnedIds) {
       const a = byId.get(id);
-      if (a && isPinnableUsageAccount(a)) matched.push(a);
+      if (a) {
+        if (isPinnableUsageAccount(a)) {
+          items.push({ kind: isBalanceAccount(a) ? "balance" : "account", key: a.id, account: a });
+        }
+        continue;
+      }
+      const parsed = parseUsageWindowPinId(id);
+      if (!parsed) continue;
+      const acct = byId.get(parsed.accountId);
+      const win = acct?.windows.find((w) => windowKey(w) === parsed.windowKey);
+      if (acct && win) items.push({ kind: "window", key: id, account: acct, window: win });
     }
-    if (matched.length > 0) {
-      return {
-        bars: matched.filter((a) => !isBalanceAccount(a)),
-        balances: matched.filter(isBalanceAccount),
-        custom: true,
-      };
-    }
+    if (items.length > 0) return { items, custom: true };
   }
+  const automatic = attentionOnly ? live.filter(sidebarUsageAccountNeedsAttention) : live;
   return {
-    bars: topAccounts(live),
-    balances: live.filter(isBalanceAccount),
+    items: [
+      ...topAccounts(automatic).map((account): SidebarUsageItem => ({ kind: "account", key: account.id, account })),
+      ...automatic.filter(isBalanceAccount).map((account): SidebarUsageItem => ({ kind: "balance", key: account.id, account })),
+    ],
     custom: false,
   };
 }
 
-/** The longest stretch the reset timeline shows: windows resetting later are drawn to its end. */
-export const TIMELINE_CAP_MS = 7 * 24 * 3600_000;
-
-/** The windows of one account, in the order a card lists them: the plan's own 5h, then 7d, then the other plan windows
- *  by length, and last the per-model allowances (by length too). */
-export function sortedWindows(a: Pick<UsageAccount, "windows">): UsageWindow[] {
-  const rank = (w: UsageWindow) => {
-    const m = windowMinutes(w);
-    return (w.model ? 2e6 : 0) + (m === 300 ? 0 : m === 10080 ? 1 : 2 + m);
-  };
-  return [...a.windows].sort((x, y) => rank(x) - rank(y));
-}
-
-/** When an account's plan 7d window resets, in ms; Infinity without one (or without a reset time): those sort last. */
-export function weeklyResetMs(a: Pick<UsageAccount, "windows">): number {
-  const w = a.windows.find((x) => !x.model && windowMinutes(x) === 10080 && x.resets_at);
-  const at = w?.resets_at ? Date.parse(w.resets_at) : NaN;
-  return Number.isFinite(at) ? at : Infinity;
-}
-
-/** A card's accounts: the soonest 7d reset first; accounts without one last, then by name (case-insensitive) and id. */
-export function sortForCard(accounts: UsageAccount[]): UsageAccount[] {
-  return [...accounts].sort((a, b) => {
-    const x = weeklyResetMs(a);
-    const y = weeklyResetMs(b);
-    if (x !== y) return x < y ? -1 : 1;
-    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
-  });
-}
-
-export interface ProviderGroup {
-  provider: string;
-  /** Sorted by `sortForCard`. */
-  accounts: UsageAccount[];
-  /** The newest `sampled_at` of the group, "" when none reads as a time. */
-  sampledAt: string;
-}
-
-/** The accounts grouped by provider (account type), groups in the order the hub first listed them. */
-export function groupByProvider(accounts: UsageAccount[]): ProviderGroup[] {
-  const by = new Map<string, UsageAccount[]>();
-  for (const a of accounts) {
-    const provider = canonicalUsageProvider(a.provider);
-    by.set(provider, [...(by.get(provider) ?? []), a]);
+/** Whether this account's own row earns the sidebar: degraded source, text notice, a balance that needs attention, or
+ *  usage outside the calm headroom band. Historical-only readings are premises of the card, not rows. */
+export function sidebarUsageAccountNeedsAttention(a: UsageAccount): boolean {
+  if (a.notice?.trim() || a.headline?.trim() || a.problem) return true;
+  if (isBalanceAccount(a)) {
+    const amount = a.balance ? Number(a.balance.amount) : NaN;
+    return !Number.isFinite(amount) || amount <= 0;
   }
-  return [...by].map(([provider, list]) => {
-    const newest = list.reduce((m, a) => Math.max(m, Date.parse(a.sampled_at) || -Infinity), -Infinity);
-    return { provider, accounts: sortForCard(list), sampledAt: Number.isFinite(newest) ? new Date(newest).toISOString() : "" };
-  });
+  if (!a.windows.length) return false;
+  const tightest = tightestRemaining(a);
+  return remainingTone(tightest.remaining, tightest.reserve) !== "green";
 }
 
-const PROVIDER_TITLES: Record<string, string> = { xai: "xAI", deepseek: "DeepSeek", kimi: "Kimi" };
-/** A provider's name for a card title: its own spelling when known, else the id with a capital. */
-export function providerTitle(provider: string): string {
-  const id = canonicalUsageProvider(provider);
-  return PROVIDER_TITLES[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
+/** Whether the sidebar card earns its room: an account or pinned window has left the green headroom band, or a prepaid
+ *  balance is empty or unreadable. The bands are the remaining-quota tones (remainingTone: the user's alert level and
+ *  `REMAINING_WARN_HEADROOM`) relative to each window's protection reserve, not a second threshold. */
+export function sidebarUsageNeedsAttention(
+  accounts: UsageAccount[],
+  pinnedIds: readonly string[] = [],
+  now = Date.now(),
+): boolean {
+  const live = liveAccounts(accounts, now);
+  const { items, custom } = selectSidebarUsageItems(live, pinnedIds, true);
+  if (custom && items.length > 0) return true;
+  if (items.some((item) => {
+    const a = item.account;
+    if (item.kind === "balance") {
+      const amount = a.balance ? Number(a.balance.amount) : NaN;
+      return !Number.isFinite(amount) || amount <= 0;
+    }
+    if (a.notice?.trim() || a.headline?.trim() || a.problem) return true;
+    if (item.kind === "window") {
+      return remainingTone(remainingPercent(item.window.used_percent), protectReserve(item.window.protect_percent) ?? 0) !== "green";
+    }
+    const tightest = tightestRemaining(a);
+    return remainingTone(tightest.remaining, tightest.reserve) !== "green";
+  })) return true;
+  // Notice/headline extensions and a historical-only Codex reading have no ranked item, but UsageBars draws them directly.
+  return live.some((a) => Boolean(a.notice?.trim() || a.headline?.trim() || a.problem)) ||
+    (!live.some((a) => !isHistoricalCodexReading(a) && Boolean(a.windows.length || isBalanceAccount(a))) &&
+      live.some(isHistoricalCodexReading));
 }
 
-const HOUR_MS = 3600_000;
-/** The shared axis: now, then these hours from now. The first 24 hours take 45% of the width, 1 to 7 days the other 55%. */
-export const TIMELINE_TICKS_HOURS = [6, 12, 24, 72, 120, 168] as const;
-/** Where `ms` from now falls along the axis, 0-1 (clamped at 7 days). */
-export function timelinePosition(ms: number): number {
-  const h = Math.max(0, Math.min(ms, TIMELINE_CAP_MS)) / HOUR_MS;
-  return h <= 24 ? (h / 24) * 0.45 : 0.45 + ((h - 24) / 144) * 0.55;
-}
-
-/** Time left as a short label: "45m", "1.5h", "2d 3h" (each language's units). */
-export function remainingText(ms: number): string {
-  const mins = Math.ceil(ms / 60_000);
-  if (mins < 60) return tr("usage.minutes", { m: Math.max(1, mins) });
-  const hours = ms / HOUR_MS;
-  if (hours < 24) return tr("usage.hours", { h: Math.round(hours * 10) / 10 });
-  const d = Math.floor(hours / 24);
-  const h = Math.round(hours - d * 24);
-  return h === 0 ? tr("usage.days", { d }) : tr("usage.days_hours", { d, h });
+/** Choose which live accounts appear in the collapsed sidebar strip (account-level projection of `selectSidebarUsageItems`). */
+export function selectSidebarUsageAccounts(
+  live: UsageAccount[],
+  pinnedIds: readonly string[],
+): { bars: UsageAccount[]; balances: UsageAccount[]; custom: boolean } {
+  const { items, custom } = selectSidebarUsageItems(live, pinnedIds);
+  const bars: UsageAccount[] = [];
+  const balances: UsageAccount[] = [];
+  for (const item of items) {
+    if (item.kind === "balance") balances.push(item.account);
+    else bars.push(item.account);
+  }
+  return { bars, balances, custom };
 }
 
 export const isWarn = (percent: number) => percent >= WARN_PERCENT;
@@ -457,6 +550,7 @@ export interface UnconnectedProvider {
   id: string;
   title: string;
   agent: string;
+  base_url?: string;
 }
 
 const emptyAccounts: UsageAccount[] = [];
@@ -475,22 +569,74 @@ function publishUsage(accounts: UsageAccount[], ready = usageReady, hidden = usa
   for (const listener of listeners) listener();
 }
 
+/** What POST /api/v1/usage/windows/refresh answers: the ordinary answer plus `details`, the same accounts as the
+ *  details route names them (docs/server/usage-windows.md "Refresh now"). */
+export interface UsageRefresh {
+  accounts: UsageAccount[];
+  hidden_providers?: string[];
+  can_refresh?: boolean;
+  details?: UsageAccount[];
+}
+
+// The poll and Refresh now share one sequence: the newest request decides, whichever kind it is.
+let sequence = 0;
+/** The hub's manager answers Refresh now: its last answer said `can_refresh` (an older one does not). */
+let refreshable = false;
+export const usageCanRefresh = () => refreshable;
+/** The Refresh now in flight, for the credential it was made with: the poll leaves the windows to it meanwhile. */
+let refreshing: { owner: string } | undefined;
+
+function take(r: UsageRefresh) {
+  refreshable = r.can_refresh === true;
+  if (listeners.size) publishUsage(r.accounts ?? emptyAccounts, true, r.hidden_providers?.map(canonicalUsageProvider) ?? noProviders);
+}
+
+/** A Refresh now starts (lib/usage-refresh.ts, which only the usage dialog loads): the poll waits for it, its answer
+ *  counts while it is still the newest request for this credential, and `take` puts that answer in the store. */
+export function startUsageRefresh(owner: string) {
+  const mine = ++sequence;
+  const hold = { owner };
+  refreshing = hold;
+  return {
+    current: () => sequence === mine && owner === credentialOwner(),
+    take,
+    end: () => {
+      if (refreshing === hold) refreshing = undefined;
+    },
+  };
+}
+
 function pollUsage() {
   let dead = false;
-  // The tab coming back to the front can overlap the poll. Only the newest reply counts.
-  let seq = 0;
+  let activeOwner = credentialOwner();
+  // The tab coming back to the front can overlap the poll or a refresh. Only the newest reply counts.
   const load = () => {
-    if (document.visibilityState !== "visible") return;
-    const mine = ++seq;
-    const current = () => !dead && mine === seq;
-    api<{ accounts?: UsageAccount[]; hidden_providers?: string[] }>("/usage/windows")
-      .then((r) => current() && publishUsage(r.accounts ?? emptyAccounts, true, r.hidden_providers?.map(canonicalUsageProvider) ?? noProviders))
+    const prev = activeOwner;
+    const owner = credentialOwner();
+    if (owner !== prev || document.visibilityState !== "visible" || refreshing?.owner === owner) return;
+    const mine = ++sequence;
+    const current = () => !dead && mine === sequence && owner === credentialOwner();
+    api<UsageRefresh>("/usage/windows")
+      .then((r) => current() && take(r))
       .catch((e: unknown) => {
         if (!current()) return;
         const missing = e instanceof ApiError && e.status === 404;
+        if (missing) refreshable = false;
         publishUsage(missing ? emptyAccounts : usageAccounts.slice(), missing ? false : usageReady, missing ? noProviders : usageHidden);
       });
   };
+  const onCred = () => {
+    if (dead) return;
+    const next = credentialOwner();
+    if (next === activeOwner) return;
+    activeOwner = next;
+    sequence++;
+    refreshing = undefined;
+    refreshable = false;
+    publishUsage(emptyAccounts, false, noProviders);
+    if (getToken()) load();
+  };
+  const stopCred = subscribeCredentialOwner(onCred);
   load();
   const timer = setInterval(load, POLL_MS);
   document.addEventListener("visibilitychange", load);
@@ -498,6 +644,7 @@ function pollUsage() {
     dead = true;
     clearInterval(timer);
     document.removeEventListener("visibilitychange", load);
+    stopCred();
   };
 }
 
@@ -509,6 +656,9 @@ function subscribeUsage(listener: () => void) {
     if (listeners.size === 0) {
       stopPolling?.();
       stopPolling = undefined;
+      sequence++;
+      refreshing = undefined;
+      refreshable = false;
       usageAccounts = emptyAccounts;
       usageHidden = noProviders;
       usageReady = false;

@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -31,13 +33,12 @@ type chatData struct {
 	runs     int    // the bot's runs the channels follow (FeishuRuns)
 
 	// What the chat asked of the core, in order.
-	forgot    int
-	recalled  []string
-	started   []startedRun
-	stopped   []assistantwire.ChatTarget
-	resolved  []resolvedAnswer
-	boardSaid int
-	opened    []assistantwire.ChatOpenTodo
+	forgot   int
+	recalled []string
+	started  []startedRun
+	stopped  []assistantwire.ChatTarget
+	resolved []resolvedAnswer
+	opened   []assistantwire.ChatOpenTodo
 
 	// What the core answers, when a test sets it.
 	resolve     func(t assistantwire.ChatTarget) (assistantwire.ChatResolved, error)
@@ -45,15 +46,18 @@ type chatData struct {
 	view        func(ix proto.Interaction) assistantwire.AskView
 	route       func(ix proto.Interaction) assistantwire.AskRoute
 	sensitive   func(ix proto.Interaction) bool
+	direct      func(ix proto.Interaction) bool
 	state       func(id string) (ended, pending bool)
+	pendingIx   func(id string) (proto.Interaction, bool)
 	deadline    func(ix proto.Interaction) (time.Time, bool)
 	gone        func(ix proto.Interaction) bool
 	todoOf      func(chat, thread string) (assistantwire.ChatTodo, bool)
-	routes      func(todoID string) ([]assistantwire.ChatTarget, error)
 	decision    func(todoID, text, messageID string) string
-	openTarget  func(st FeishuStatus) (assistantwire.ChatTarget, string, string)
 	openTodo    func(t assistantwire.ChatOpenTodo) (string, error)
 	acceptReply func(messageID, text string) bool
+	batchDecide func(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse
+
+	guest *guestFake
 }
 
 // startedRun is a run the chat asked the core to start for a message (Host.StartRun).
@@ -70,9 +74,10 @@ type startedRun struct {
 
 // resolvedAnswer is an interaction the chat answered (Host.ResolveInteraction).
 type resolvedAnswer struct {
-	id     string
-	r      proto.Resolution
-	action string
+	id       string
+	r        proto.Resolution
+	action   string
+	expected *time.Time
 }
 
 func (s *Service) ch() *chatData {
@@ -135,9 +140,6 @@ func (s *Service) RecallRun(messageID string) {
 	s.tmu.Unlock()
 }
 
-func (s *Service) WorkbenchOn(assistantwire.FeishuFeatures, bool) {}
-func (s *Service) WorkbenchActive() bool                          { return false }
-
 func (s *Service) CallApp(ctx context.Context, app, method string, params, out any) error {
 	raw, _ := json.Marshal(params)
 	res, err := s.hub.AppCall(ctx, AppCall{AppID: app, Method: method, Params: raw})
@@ -172,6 +174,18 @@ func (s *Service) ResolveTarget(_ context.Context, t assistantwire.ChatTarget) (
 	}
 	r.Session, r.Label = proto.Session{MachineID: "server", SessionID: sid}, "chat "+sid
 	return r, nil
+}
+
+func (s *Service) SessionExists(_ context.Context, machine, session string) bool {
+	if machine == "" {
+		machine = "server"
+	}
+	for _, sess := range s.ch().sessions[machine] {
+		if sess.SessionID == session {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) TargetLabel(context.Context, assistantwire.ChatTarget) string { return s.wb().target }
@@ -239,6 +253,8 @@ func (s *Service) ApproveOwnerAction(context.Context, botcard.MessageEvent, stri
 	return false
 }
 
+func (s *Service) ProjectReviewOwnerInput(context.Context, string, string, string) error { return nil }
+
 func (s *Service) InterruptConversation(_ context.Context, rt assistantwire.ChatResolved) (string, string) {
 	d := s.ch()
 	s.tmu.Lock()
@@ -249,8 +265,8 @@ func (s *Service) InterruptConversation(_ context.Context, rt assistantwire.Chat
 
 func (s *Service) TurnPending(string, string) bool { return false }
 
-func (s *Service) StopProgressCard(_ context.Context, _ assistantwire.FeishuFeatures, t assistantwire.ChatTarget, _ string) (string, string) {
-	return "info", "expired"
+func (s *Service) FindInterruptibleRun(func(*channel.Run) bool) func(proto.Session, func(string) string) {
+	return nil
 }
 
 func (s *Service) Conversations(context.Context) ([]proto.Session, string) {
@@ -294,8 +310,6 @@ func (s *Service) FeishuRuns() int                     { return s.ch().runs }
 func (s *Service) VisiblePending() []proto.Interaction { return s.ch().pending }
 
 func (s *Service) PendingQuestion(ix proto.Interaction) string { return strings.TrimSpace(ix.Summary) }
-
-func (s *Service) StandingBoardCommand(context.Context) bool { return false }
 
 func (s *Service) MainChat(context.Context) (string, string) { return s.ch().main, "server" }
 
@@ -366,6 +380,13 @@ func (s *Service) AskSensitive(_ context.Context, ix proto.Interaction) bool {
 	return false
 }
 
+func (s *Service) AskDirect(_ context.Context, ix proto.Interaction) bool {
+	if f := s.ch().direct; f != nil {
+		return f(ix)
+	}
+	return false
+}
+
 // AskState is the core's record of interaction id: the test's (state), else not ended and up.
 func (s *Service) AskState(id string) (ended, pending bool) {
 	if f := s.ch().state; f != nil {
@@ -374,10 +395,24 @@ func (s *Service) AskState(id string) (ended, pending bool) {
 	return false, true
 }
 
-func (s *Service) ResolveInteraction(_ context.Context, id string, r proto.Resolution, action string) (bool, error) {
+func (s *Service) AskStateFor(ix proto.Interaction) (ended, pending bool) { return s.AskState(ix.ID) }
+
+// AskPending is the interaction up under id: the test's (pendingIx), else none.
+func (s *Service) AskPending(id string) (proto.Interaction, bool) {
+	if f := s.ch().pendingIx; f != nil {
+		return f(id)
+	}
+	return proto.Interaction{}, false
+}
+
+func (s *Service) ResolveInteraction(ctx context.Context, id string, r proto.Resolution, action string) (bool, error) {
+	return s.ResolveInteractionAt(ctx, id, r, action, nil)
+}
+
+func (s *Service) ResolveInteractionAt(_ context.Context, id string, r proto.Resolution, action string, expected *time.Time) (bool, error) {
 	d := s.ch()
 	s.tmu.Lock()
-	d.resolved = append(d.resolved, resolvedAnswer{id: id, r: r, action: action})
+	d.resolved = append(d.resolved, resolvedAnswer{id: id, r: r, action: action, expected: expected})
 	answer := d.answer
 	s.tmu.Unlock()
 	if answer != nil {
@@ -392,8 +427,19 @@ func (s *Service) ClarifyInteraction(context.Context, string, string, string, st
 	return true, nil
 }
 
+func (s *Service) ClarifyInteractionAt(context.Context, string, string, string, string, string, string, *time.Time) (bool, error) {
+	return true, nil
+}
+
 func (s *Service) AcceptAction(context.Context, *botcard.CardAction) (string, string) {
 	return "info", "accepted"
+}
+
+func (s *Service) BatchDecisionAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse {
+	if f := s.ch().batchDecide; f != nil {
+		return f(ctx, a)
+	}
+	return toast("info", "batch decided")
 }
 func (s *Service) LaterHandled(context.Context, string) (bool, error)       { return true, nil }
 func (s *Service) TabName(context.Context, string) string                   { return "" }
@@ -417,13 +463,6 @@ func (s *Service) ApprovalNudgeDeadline(ix proto.Interaction) (time.Time, bool) 
 	return ix.ExpiresAt, !ix.ExpiresAt.IsZero()
 }
 
-func (s *Service) BoardChanged() {
-	d := s.ch()
-	s.tmu.Lock()
-	d.boardSaid++
-	s.tmu.Unlock()
-}
-
 func (s *Service) IxToolName(ix proto.Interaction) string {
 	if ix.ToolTitle != "" {
 		return ix.ToolTitle
@@ -441,13 +480,10 @@ func (s *Service) TodoOfThread(chat, thread string) (assistantwire.ChatTodo, boo
 	return assistantwire.ChatTodo{}, false
 }
 
-func (s *Service) ThreadNoReply(context.Context, botcard.MessageEvent, string, string, string) {}
+func (s *Service) ThreadNoReply(context.Context, string, string, assistantwire.ChannelTarget) {}
 
-func (s *Service) ThreadRoutes(_ context.Context, todoID string, _ assistantwire.FeishuFeatures) ([]assistantwire.ChatTarget, error) {
-	if f := s.ch().routes; f != nil {
-		return f(todoID)
-	}
-	return []assistantwire.ChatTarget{{Kind: targetMain}}, nil
+func (s *Service) ThreadRouteCandidates(context.Context, string) []assistantwire.ChatTarget {
+	return nil
 }
 
 func (s *Service) TopicDecision(_ context.Context, todoID, _, text, messageID string) string {
@@ -465,13 +501,6 @@ func (s *Service) AskTodoTopicAnswer(context.Context, string, string) (string, b
 func (s *Service) SettleAskClaim(context.Context, string, bool) {}
 func (s *Service) CloseAskTodo(context.Context, string)         {}
 
-func (s *Service) OpenTarget(_ context.Context, st FeishuStatus) (assistantwire.ChatTarget, string, string) {
-	if f := s.ch().openTarget; f != nil {
-		return f(st)
-	}
-	return assistantwire.ChatTarget{Kind: targetMain}, "m1", ""
-}
-
 func (s *Service) TodoTitle(_ context.Context, words string, _ i18n.Lang, _ bool) (string, bool) {
 	return oneLine(words), true
 }
@@ -486,4 +515,112 @@ func (s *Service) OpenTodo(_ context.Context, t assistantwire.ChatOpenTodo) (str
 		return open(t)
 	}
 	return "todo_1", nil
+}
+
+// startedHandoff is a proxy reply the module asked the core to run as a guest (Host.StartHandoffGuest).
+type startedHandoff struct {
+	id, text, launcher string
+}
+
+func (s *Service) handoffs() *handoffFake {
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	if s.hod == nil {
+		s.hod = &handoffFake{}
+	}
+	return s.hod
+}
+
+// handoffFake is what the module asked of the core for a proxy reply, and what the core answers.
+type handoffFake struct {
+	started   []startedHandoff
+	raised    []assistantwire.OutsideDecisionRequest
+	withdrawn []string
+	startErr  error
+	raiseErr  error
+	nextID    int
+}
+
+func (s *Service) StartHandoffGuest(_ context.Context, handoff, text, launcher string) (string, string, error) {
+	d := s.handoffs()
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	d.started = append(d.started, startedHandoff{handoff, text, launcher})
+	if d.startErr != nil {
+		return "", "", d.startErr
+	}
+	return "mac", "sess-" + handoff, nil
+}
+
+func (s *Service) RaiseHandoffDecision(_ context.Context, _ string, req assistantwire.OutsideDecisionRequest) (string, error) {
+	d := s.handoffs()
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	d.raised = append(d.raised, req)
+	if d.raiseErr != nil {
+		return "", d.raiseErr
+	}
+	d.nextID++
+	return "odc_" + strconv.Itoa(d.nextID), nil
+}
+
+func (s *Service) WithdrawHandoffDecision(_ context.Context, id string) {
+	d := s.handoffs()
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	d.withdrawn = append(d.withdrawn, id)
+}
+
+// guestFake records the group guest conversations the module started and the later questions it sent.
+type guestFake struct {
+	mu       sync.Mutex
+	starts   []guestStart
+	sends    []guestSend
+	startErr error
+	onStart  func(group string) (string, string, error)
+	gone     bool
+}
+
+type guestStart struct {
+	key, text, launcher string
+	tools               []string
+}
+type guestSend struct{ machine, session, turn string }
+
+func (s *Service) guests() *guestFake {
+	d := s.ch()
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	if d.guest == nil {
+		d.guest = &guestFake{}
+	}
+	return d.guest
+}
+
+func (s *Service) StartGroupGuest(_ context.Context, group, text, launcher string, tools []string) (string, string, error) {
+	f := s.guests()
+	f.mu.Lock()
+	f.starts = append(f.starts, guestStart{group, text, launcher, append([]string(nil), tools...)})
+	onStart := f.onStart
+	err := f.startErr
+	f.mu.Unlock()
+	if onStart != nil {
+		return onStart(group)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return "m1", "s1", nil
+}
+
+func (s *Service) SendGroupGuest(_ context.Context, machine, session, turn, _ string) error {
+	f := s.guests()
+	f.mu.Lock()
+	f.sends = append(f.sends, guestSend{machine, session, turn})
+	gone := f.gone
+	f.mu.Unlock()
+	if gone {
+		return errors.New(guestGone)
+	}
+	return nil
 }

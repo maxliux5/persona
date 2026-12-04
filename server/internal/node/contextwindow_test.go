@@ -422,3 +422,37 @@ func TestRuntimeSessionManagedLauncherContextWindow(t *testing.T) {
 		t.Fatalf("paseo-over overload fallback window=%d, want 200000", s.ContextWindow)
 	}
 }
+
+func TestClaudeDesktopUsesProcessCompactionBudget(t *testing.T) {
+	s := proto.Session{ContextTokens: 180000, ContextWindow: 1000000}
+	env := pickedEnv("CLAUDE_CODE_AUTO_COMPACT_WINDOW=500000 CLAUDE_CODE_MAX_CONTEXT_TOKENS=1000000")
+	setClaudeProcessWindow(&s, env)
+	if s.ContextWindow != 500000 || s.ContextTokens != 180000 {
+		t.Fatal(s.ContextWindow, s.ContextTokens)
+	}
+	setClaudeProcessWindow(&s, nil)
+	if s.ContextWindow != 500000 {
+		t.Fatal("unknown override erased the budget")
+	}
+}
+
+func TestSetContextPreservesRequestSample(t *testing.T) {
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	var row proto.Session
+	m := quickMeta{contextTokens: 200000, contextAt: at}
+	setContext(&row, m)
+	if !row.ContextSampleTime().Equal(at) {
+		t.Fatalf("sample = %v, want %v", row.ContextSampleTime(), at)
+	}
+	// Equal-sized requests refresh sampling evidence without relying on a token change.
+	m.contextAt = at.Add(time.Minute)
+	setContext(&row, m)
+	if !row.ContextSampleTime().Equal(m.contextAt) {
+		t.Fatal("equal-sized request did not refresh sample")
+	}
+	m.contextTokens = 0
+	setContext(&row, m)
+	if !row.ContextSampleTime().IsZero() {
+		t.Fatal("unknown context kept a request sample")
+	}
+}

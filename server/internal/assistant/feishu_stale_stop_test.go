@@ -220,6 +220,29 @@ func TestFeishuStaleStopConcurrentCurrentPresses(t *testing.T) {
 	}
 }
 
+func TestFeishuStopHoldsProgressLockDuringInterrupt(t *testing.T) {
+	needsLarkLayer(t)
+	s, f := stopCardHub(t, FeishuFeatures{Main: true})
+	a := currentStopCard(s, botTarget{Kind: targetPersona, MachineID: "server", SessionID: "conv0001"})
+	_, prog := s.channelRunByID("fb_stop")
+	f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) {
+		if prog.mu.TryLock() {
+			prog.mu.Unlock()
+			t.Error("progress lock was released before interrupt delivery")
+		}
+		if s.chans.mu.TryLock() {
+			s.chans.mu.Unlock()
+		} else {
+			t.Error("channel state lock was held during interrupt delivery")
+		}
+		return nil, nil
+	})
+	out := s.larkModule().Action(t.Context(), a, "")
+	if out.Toast == nil || out.Toast.Type != "success" || len(f.interrupted()) != 1 {
+		t.Fatalf("current card did not interrupt once: %+v / %v", out.Toast, f.interrupted())
+	}
+}
+
 // stopWatcherHub gates only the first device list after this test's message send returned. Other device lists before
 // that send belong to routing, not the run watcher.
 type stopWatcherHub struct {
@@ -263,9 +286,10 @@ func TestFeishuStopBeforeTheRunWatcher(t *testing.T) {
 // holdDelivery is non-nil only for the early-failure regression: delivery waits
 // before calling the real e.deliver, so only cleanup can release it.
 func testFeishuStopBeforeTheRunWatcher(t *testing.T, delivered chan struct{}, holdDelivery chan struct{}) {
-	e := newThreadEnv(t, nil)
-	h := &stopWatcherHub{fakeHub: e.f, watching: make(chan struct{}), release: make(chan struct{}), hold: holdDelivery != nil}
-	setHub(e.s, h)
+	f := newFakeHub().withMachine()
+	h := &stopWatcherHub{fakeHub: f, watching: make(chan struct{}), release: make(chan struct{}), hold: holdDelivery != nil}
+	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
+	e := withFeishuThread(&todoEnv{t: t, s: s, f: f})
 	e.topicTodo("发版")
 	go func() {
 		defer close(delivered)

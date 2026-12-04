@@ -16,6 +16,15 @@ func TestFallbackUpstreamFailed(t *testing.T) {
 	h.hubUpload(meetingRec, 1, nil)
 	p, _ := h.open(meetingRec, 0, nil)
 	p.audio(1.2)
+	waitFor(t, "the job ready or the problem", func() bool {
+		if len(p.of("problem")) > 0 {
+			return true
+		}
+		r := h.s.hubRunOf(meetingRec)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.job != nil && r.job.ready
+	})
 	if f := p.wait("problem", 1); f["code"] != problemUpstreamFailed {
 		t.Fatalf("problem %v", f)
 	}
@@ -74,9 +83,9 @@ func TestFallbackJobStalled(t *testing.T) {
 	if f := p.wait("problem", 1); f["code"] != problemUpstreamFailed {
 		t.Fatalf("problem %v", f)
 	}
-	if !h.tr.jobsOf(extwire.TranscriptionLive)[0].over() {
-		t.Fatal("the stalled job is still open")
-	}
+	// The manager closes the job's connection as it reports the problem; the fake marks the job over once its handler
+	// sees the connection end, a moment later. Wait for that, not for the problem alone.
+	waitFor(t, "the stalled job closed", func() bool { return h.tr.jobsOf(extwire.TranscriptionLive)[0].over() })
 	waitFor(t, "the fallback", func() bool { return h.transcription(meetingRec)["fallback"] == true })
 	waitFor(t, "the phone's line", func() bool { return slices.Contains(lineTexts(h.lines(meetingRec)), "Phone text.") })
 }

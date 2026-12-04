@@ -23,6 +23,7 @@ internal/approval
 internal/archguard
 internal/assistant
 internal/assistant/archiverecovery
+internal/assistant/kbsent
 internal/assistant/kernel
 internal/assistant/repository
 internal/assistant/repositorystore
@@ -30,7 +31,6 @@ internal/assistant/saved
 internal/assistant/todo/conflict
 internal/assistant/todo/mergetrain
 internal/assistant/todo/projection
-internal/assistant/todo/stagegate
 internal/assistantskills
 internal/assistantwire
 internal/botcard
@@ -48,7 +48,6 @@ internal/cliport
 internal/clitext
 internal/cliwire
 internal/closeout
-internal/compat
 internal/compatprobe
 internal/configuration
 internal/connector
@@ -58,7 +57,6 @@ internal/connector/serve
 internal/connectorwire
 internal/db
 internal/db/dbtest
-internal/deeplink
 internal/depguard
 internal/devices
 internal/devicewire
@@ -89,7 +87,6 @@ internal/hub
 internal/hubcli
 internal/hubclient
 internal/hubedge
-internal/i18n
 internal/identity
 internal/imageorient
 internal/imessagewire
@@ -99,7 +96,6 @@ internal/kbwire
 internal/knowledgeuihost
 internal/lark
 internal/larkhost
-internal/lazyre
 internal/lcuconfirm
 internal/link
 internal/linktray
@@ -123,9 +119,8 @@ internal/modules/briefing
 internal/modules/github
 internal/modules/health
 internal/modules/imessage
-internal/modules/knowledge-ui
-internal/modules/knowledge-ui/kbhistory
-internal/modules/knowledge-ui/kbsent
+internal/modules/knowledge-history
+internal/modules/knowledge-history/kbhistory
 internal/modules/lark
 internal/modules/lark/connector/larkcli
 internal/modules/lark/feishubot
@@ -191,7 +186,6 @@ internal/relayproto
 internal/remoteimage
 internal/repositorywire
 internal/resourcequeue
-internal/rexcli
 internal/rpc
 internal/runtimepkg
 internal/runtimepkg/gen
@@ -213,14 +207,11 @@ internal/sysmon
 internal/taskworkspace
 internal/teamdocs
 internal/terminalmaintenance
-internal/terncli
 internal/testhome
-internal/textfmt
 internal/tmux
 internal/toolcli
 internal/toolschema
 internal/transcribejob
-internal/transcribelive
 internal/transcript
 internal/tunnel
 internal/tzguard
@@ -236,6 +227,7 @@ internal/workspacenaming
 plugins
 scripts/fleetsoak
 scripts/pushrec
+scripts/transcribelive
 
 # Pending: the names the PRs open when this freeze landed were adding, each with its PRs
 # (python3 scripts/test/name_freezes.py pending --write, 2026-11-25; drafts idle more than 14 days left out).

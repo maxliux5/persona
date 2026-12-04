@@ -69,18 +69,25 @@ final class PersonaQueueUITests: XCTestCase {
         try shot(app, "strip")
     }
 
-    /// The strip names the assistant, and Send Now sends at one tap (#7169): its Persona wording, which a confirmation
-    /// used to show, is the button's VoiceOver hint (`QueueStripHintTests`), never drawn over the chat.
+    /// The composer-top queue strip shows the concise queued count without naming Claude, and Send Now sends at one tap
+    /// (#7169, #16165): its Persona wording, which a confirmation used to show, stays in the button's VoiceOver hint
+    /// (`QueueStripHintTests`), never drawn over the chat.
     @MainActor func testPersonaSendNowSendsAtOneTap() throws {
         let app = launch()
         let strip = app.descendants(matching: .any)["queue-strip"].firstMatch
         XCTAssertTrue(strip.waitForExistence(timeout: 20), app.debugDescription)
-        // The assistant by the name shown everywhere else (#6489: the roster's, 「助手」 in the mock), never Claude.
-        let named = { (name: String) in strip.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", name)).firstMatch }
-        XCTAssertTrue(named("助手").exists, "the queue does not name the assistant:\n\(strip.debugDescription)")
-        XCTAssertFalse(named("Claude").exists, "the queue names Claude, not the assistant:\n\(strip.debugDescription)")
+        let toggle = strip.buttons["queue-strip.toggle"]
+        XCTAssertTrue(toggle.exists, "the queue has a separate disclosure control")
+        XCTAssertTrue(toggle.label.contains("排队中"), "the queue strip does not show the queued count")
+        XCTAssertFalse(toggle.label.contains("Claude"), "the queue names the assistant")
         let sendNow = app.buttons["queue-send-now"]
         XCTAssertTrue(sendNow.waitForExistence(timeout: 5), "no Send Now for the user's own queued messages:\n\(app.debugDescription)")
+        for control in [toggle, sendNow] {
+            XCTAssertTrue(control.isHittable, "\(control.identifier) must be reachable")
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44, "\(control.identifier) must have a full touch target")
+            XCTAssertGreaterThanOrEqual(control.frame.width, 44, "\(control.identifier) must have a full touch target")
+        }
+        XCTAssertFalse(toggle.frame.intersects(sendNow.frame), "disclosing the queue and sending it use separate targets")
         let before = try sendNows().count
         sendNow.tap()
         XCTAssertTrue(sendNow.waitForNonExistence(timeout: 10), "one tap on Send Now did not send:\n\(app.debugDescription)")

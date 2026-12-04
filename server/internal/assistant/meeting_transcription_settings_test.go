@@ -36,8 +36,15 @@ func transcriptionSettingsRequest(t *testing.T, s *Service, method, role, body s
 
 func TestMeetingTranscriptionDefaultSetting(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
-	get := func() map[string]any { return transcriptionSettingsRequest(t, s, "GET", "", "", 200) }
-	put := func(body string) map[string]any { return transcriptionSettingsRequest(t, s, "PUT", "", body, 200) }
+	// GET reports the cached answer; this fixture explicitly runs the background probe before checking it.
+	get := func() map[string]any {
+		s.transcriptionReadyNow()
+		return transcriptionSettingsRequest(t, s, "GET", "", "", 200)
+	}
+	put := func(body string) map[string]any {
+		transcriptionSettingsRequest(t, s, "PUT", "", body, 200)
+		return get()
+	}
 	check := func(out map[string]any, mode, extension string, glossary []any, ready bool) {
 		t.Helper()
 		if out["meeting_transcription_default"] != mode || out["meeting_transcription_extension"] != extension ||
@@ -75,8 +82,9 @@ func TestMeetingTranscriptionDefaultSetting(t *testing.T) {
 	check(put(`{"meeting_glossary":[" Alice\nBo ","alice bo","","\t ","  A   B  "]}`), "device", "", []any{"Alice Bo", "A B"}, true)
 	check(put(`{"meeting_transcription_default":"hub","meeting_transcription_extension":"example/text"}`), "hub", "example/text", []any{"Alice Bo", "A B"}, true)
 	check(put(`{"recording_days":40}`), "hub", "example/text", []any{"Alice Bo", "A B"}, true)
-	restarted := New(Options{Hub: newFakeHub().withMachine(), Store: s.store})
+	restarted := New(Options{Hub: newFakeHub().withMachine(), Store: s.storeAccessor()})
 	restarted.trans = f
+	restarted.transcriptionReadyAwait()
 	check(transcriptionSettingsRequest(t, restarted, "GET", "", "", 200), "hub", "example/text", []any{"Alice Bo", "A B"}, true)
 	f.set(extwire.TranscriptionInfo{}, errors.New("disabled"))
 	check(put(`{"meeting_transcription_extension":"example/text","meeting_glossary":[]}`), "hub", "example/text", []any{}, false)
@@ -349,7 +357,7 @@ func TestMeetingTranscriptionDefaultSettingsTool(t *testing.T) {
 			cancel()
 			return
 		}
-		if q.Summary != change.card(s.lang(ctx)) || q.ToolName != "persona_settings" || q.Kind != proto.IxPermission {
+		if cardChange(q.Summary) != change.card(s.lang(ctx)) || q.ToolName != "persona_settings" || q.Kind != proto.IxPermission {
 			t.Errorf("unexpected card: %+v", q)
 		}
 		if got := meetingTranscriptionDefaultOf(s.settings(ctx)); got != "device" {
@@ -409,7 +417,7 @@ func TestMeetingTranscriptionCardsAndNoDatabase(t *testing.T) {
 	}
 	// Finish the readiness check before replacing the store it reads.
 	recWait(t, s)
-	s.store = func() Store { return nil }
+	s.setStore(func() Store { return nil })
 	if _, err := change.apply(ctx); err == nil {
 		t.Fatal("applied after database disappeared")
 	}

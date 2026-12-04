@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -69,19 +70,14 @@ func (c *briefFallbackPosts) cards() []string {
 
 func briefFallbackFacts() *briefFacts {
 	now := time.Now().UTC()
-	return &briefFacts{At: now, l: i18n.ZhHans, web: testWeb, loc: time.UTC, Changed: map[string]string{}, Asks: map[string]acceptAsk{},
+	return &briefFacts{At: now, Lang: string(i18n.ZhHans), Web: testWeb, Loc: time.UTC, Changed: map[string]string{}, Asks: map[string]modapi.BriefAsk{},
 		Directions: []prompts.BriefDirection{{ID: "main", Name: "Main", Owner: true, Open: 1, Link: testWeb + "/persona/main",
 			Waits: []prompts.BriefWait{{TodoID: "todo-stopped", Title: "Stopped on quota", Kind: "stalled", Since: now.Add(-time.Hour),
 				WaitingOn: "technical", Link: testWeb + "/todos/todo-stopped", Line: "Stopped on quota · stopped for 1 hour"}}}}}
 }
 
 func attachBriefFallback(s *Service, session, label string, fallbackOnly bool) {
-	s.brief.mu.Lock()
-	defer s.brief.mu.Unlock()
-	if s.brief.bySession == nil {
-		s.brief.bySession = map[string]*briefRun{}
-	}
-	s.brief.bySession[session] = &briefRun{facts: briefFallbackFacts(), label: label, fallbackOnly: fallbackOnly}
+	s.briefSetSessionRun(session, &briefRun{Facts: briefFallbackFacts(), Label: label, FallbackOnly: fallbackOnly})
 }
 
 func initBriefFallbackState(s *Service) {
@@ -94,12 +90,13 @@ func initBriefFallbackState(s *Service) {
 	s.accept.mu.Lock()
 	s.accept.loaded, s.accept.asks = true, map[string]*acceptAsk{}
 	s.accept.mu.Unlock()
-	s.standing.fleetUp.Store(true)
+	s.fleetUp.Store(true)
 }
 
 // One routine at one scheduled due has one receipt, independent of the run id and of the bounded display history. A
 // restarted hub reads the same receipt. Missing facts and a failed receipt write consume nothing, so a later attempt can send.
 func TestBriefFallbackDeduplicatesOccurrenceAcrossRetryAndRestart(t *testing.T) {
+	needsBriefingModule(t)
 	ctx := context.Background()
 	st := &memStore{}
 	f := newFakeHub().withMachine()
@@ -191,6 +188,60 @@ func TestBriefFallbackDeduplicatesOccurrenceAcrossRetryAndRestart(t *testing.T) 
 	}
 }
 
+func TestBriefFallbackRedactsTaskLabelAcrossOutputs(t *testing.T) {
+	needsLarkLayer(t)
+	needsBriefingModule(t)
+	for _, tc := range []struct {
+		name      string
+		title     string
+		space     string
+		sensitive bool
+	}{
+		{name: "sensitive track", title: "private diagnosis", space: "unknown-sensitive", sensitive: true},
+		{name: "ordinary task", title: "Morning briefing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newFakeHub().withMachine()
+			capture := briefFallbackCapture(f)
+			s := newStorelessService(t, f)
+			initBriefFallbackState(s)
+			due := time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)
+			run := ScheduleRun{ID: "run", RefID: "morning", SessionID: "s-morning", MachineID: "server", Due: due}
+			task := Task{ID: "morning", Title: tc.title, Facts: true, Space: tc.space}
+			attachBriefFallback(s, run.SessionID, task.Title, false)
+			s.briefFallback(ctx, run, task, Device{ID: "server", Name: "Server"})
+			waitFor(t, "the brief fallback notification", func() bool { return len(f.pushed()) == 1 })
+			waitFor(t, "the brief fallback card", func() bool { return len(capture.list()) == 1 })
+
+			items, _, err := s.feed(ctx, run.SessionID, time.Time{})
+			if err != nil || len(items) == 0 {
+				t.Fatalf("fallback feed: %d items, %v", len(items), err)
+			}
+			var body modapi.BriefBody
+			if err := json.Unmarshal(items[0].Body, &body); err != nil {
+				t.Fatalf("fallback feed body: %v", err)
+			}
+			card := capture.cards()[0]
+			push := f.pushed()[0]
+			if tc.sensitive {
+				safe := i18n.T(s.lang(ctx), "assistant-health.sensitive_notice_title")
+				all := body.Title + string(items[0].Body) + card + push.Title + push.Body
+				if strings.Contains(all, tc.title) {
+					t.Fatalf("brief fallback leaked the task label: %s", all)
+				}
+				if body.Title != safe || push.Title != safe || !strings.Contains(card, safe) || !strings.Contains(push.Body, safe) {
+					t.Fatalf("brief fallback did not use the safe label: feed=%q card=%q push=%+v", body.Title, card, push)
+				}
+				return
+			}
+			if body.Title != tc.title || push.Title != tc.title || !strings.Contains(card, tc.title) || !strings.Contains(push.Body, tc.title) {
+				t.Fatalf("ordinary fallback label changed: feed=%q card=%q push=%+v", body.Title, card, push)
+			}
+		})
+	}
+}
+
 func TestBriefNotStartedFallbackDeduplicatesRetryAndRestart(t *testing.T) {
 	needsLarkLayer(t)
 	needsBriefingModule(t)
@@ -271,6 +322,7 @@ func TestBriefNotStartedFallbackDeduplicatesRetryAndRestart(t *testing.T) {
 // Report keeps its old successful behavior: north-star model input, no Facts feed/card/push. The full snapshot is attached
 // only so a model failure can still deliver deterministic facts.
 func TestBriefReportFactsAreFallbackOnly(t *testing.T) {
+	needsBriefingModule(t)
 	ctx := context.Background()
 	f := newFakeHub().withMachine()
 	s := newStorelessService(t, f)
@@ -279,9 +331,9 @@ func TestBriefReportFactsAreFallbackOnly(t *testing.T) {
 	if model := s.briefReportStart(ctx, task, time.Now().UTC()); model != "" {
 		t.Fatalf("Report without a north-star store got different model input: %q", model)
 	}
-	s.briefSent(task.ID, "s-report", false)
+	s.briefSent(ScheduleRun{RefID: task.ID, SessionID: "s-report", Due: time.Now()})
 	run := s.briefOf("s-report")
-	if run == nil || !run.fallbackOnly || run.facts == nil {
+	if run == nil || !run.FallbackOnly || run.Facts == nil {
 		t.Fatalf("Report has no retained fallback facts: %+v", run)
 	}
 	if got, claimed := s.briefClaim("s-report", "⏰ Evening report", "report-turn", false); got != nil || claimed {
@@ -306,13 +358,12 @@ func TestBriefReportFactsAreFallbackOnly(t *testing.T) {
 // The fallback itself has no assistant answer, so its retry guard follows that failed turn rather than a synthetic one.
 func TestBriefFallbackFeishuRetryUsesStableCardAndFailedTurn(t *testing.T) {
 	needsLarkLayer(t)
-	oldDelay, oldRetries := feishuMirrorRetry, feishuMirrorRetries
-	feishuMirrorRetry, feishuMirrorRetries = 10*time.Millisecond, 1
-	t.Cleanup(func() { feishuMirrorRetry, feishuMirrorRetries = oldDelay, oldRetries })
+	needsBriefingModule(t)
 	f := newFakeHub().withMachine()
 	capture := briefFallbackCapture(f)
 	capture.failNext = 1
 	s := newStorelessService(t, f)
+	s.setLarkTiming("mirror_retry", quickMirrorRetry)
 	initBriefFallbackState(s)
 	f.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "⏰ Morning briefing"},
 		proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "API Error: 529"})
@@ -436,7 +487,7 @@ func briefRetryRun(t *testing.T, succeedRetry bool) (*Service, *fakeHub, *briefF
 		for _, r := range sc.runs {
 			if r.RefID == "morning" && r.Retried {
 				if succeedRetry {
-					return r.Status == runOK && s.briefOf("s1") != nil && s.briefOf("s1").facts.At.After(time.Now().Add(-time.Minute))
+					return r.Status == runOK && s.briefOf("s1") != nil && s.briefOf("s1").Facts.At.After(time.Now().Add(-time.Minute))
 				}
 				return r.Status == runFailed
 			}

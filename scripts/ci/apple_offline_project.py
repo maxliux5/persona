@@ -18,7 +18,7 @@ import re
 SCHEME = "PersonaOfflineUnitTests"
 EXCLUDED = {
     "PersonaWatch", "PersonaWatchWidgets", "PersonaShare",
-    "PersonaVision", "PersonaVisionWidgets", "PersonaVisionNotify", "PersonaVisionShare",
+    "PersonaVision", "PersonaVisionWidgets", "PersonaVisionNotify", "PersonaVisionShare", "PersonaVisionUITests",
     "PersonaUITests", "AboutVersionAccessibilityHost", "AboutVersionAccessibilityUITests",
 }
 CANONICAL_SCHEMES = {
@@ -36,12 +36,13 @@ PACKAGES = {
     "PersonaModuleAPI": {"path": "Packages/PersonaModuleAPI"},
     "MarqueeGlow": {"url": "https://github.com/szupzj18/MarqueeGlow", "exactVersion": "0.1.0"},
 }
-MODULE_CONDITIONS = "$(inherited) PERSONA_MODULE_SCREEN_SHARE PERSONA_MODULE_HEALTH PERSONA_MODULE_VOICE"
+MODULE_CONDITIONS = "$(inherited) PERSONA_MODULE_SCREEN_SHARE PERSONA_MODULE_HEALTH PERSONA_MODULE_VOICE PERSONA_MODULE_WEEKLY_REVIEW"
 SOURCES = {
     "Persona": [
         {"path": "Modules/ScreenShare", "excludes": ["**/*.md"]},
         {"path": "Modules/Health", "excludes": ["**/*.md"]},
         {"path": "Modules/Voice", "excludes": ["**/*.md"]},
+        {"path": "Modules/WeeklyReview", "excludes": ["**/*.md"]},
         {"path": "Persona", "excludes": ["**/*.md"]},
         {"path": "Shared"},
         {"path": "LiveActivity"},
@@ -60,6 +61,8 @@ SOURCES = {
             "Shared/RequestClientMetadata.swift", "Shared/ExtensionSurfaceEntities.swift",
             "Shared/ExtensionSurfaceView.swift", "Shared/ExtensionSystemWidget.swift",
             "Shared/Design/ExtensionSurfaceTokens.swift", "Shared/Design/PersonaFace.swift", "Shared/HomeWidgets",
+            # The Home Screen and Live Activity recording allowance is part of the real widget target (#15214).
+            "Shared/Recording/PhoneRecordingAllowance.swift",
             "Shared/Design/HomeWidgetTokens.swift", "Shared/Design/HealthIntakePalette.swift",
             "Shared/Localization",
         )),
@@ -216,7 +219,7 @@ def filtered(project, profile="full", source_root=None):
     if set(project["targets"]) - set(project["schemes"]) != {
         "PersonaTests", "PersonaWidgets", "PersonaNotify", "PersonaWatchWidgets",
         "PersonaVisionWidgets", "PersonaVisionNotify", "PersonaVisionShare", "PersonaShare", "PersonaUITests",
-        "AboutVersionAccessibilityUITests",
+        "AboutVersionAccessibilityUITests", "PersonaVisionUITests",
     }:
         raise ValueError("the canonical project targets changed; regenerate and review the offline graph")
     validate_canonical_graph(project)

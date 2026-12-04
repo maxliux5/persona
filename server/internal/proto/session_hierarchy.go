@@ -4,6 +4,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/agentviewwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // IsCodexSubagent identifies delegated tasks from source metadata, even when
@@ -34,6 +37,7 @@ func (s Session) IsSubtask() bool {
 // member is empty): these sparse fields inline would take every row past its size class (TestSessionFitsItsSizeClass).
 // The Deleted flag describes no ancestry; it shares this storage to preserve the allocation budget for ordinary rows.
 type SessionHierarchy struct {
+	QuotaScope string `json:"quota_scope,omitempty"` // opaque account instance of a usage-limited turn
 	// HiddenByDirectory is manager-owned visibility, not collection or archive state.
 	HiddenByDirectory bool `json:"hidden_by_directory,omitempty"`
 	// CompletedTodo is display-only task ownership. Keep this sparse reference out of every Session's hot row.
@@ -92,8 +96,9 @@ type SessionHierarchy struct {
 	// Aliases are the other session ids its machine knows this row's conversation by, none of which it lists beside it
 	// (one conversation, one row): the Claude session holding the conversation of a runtime's session listed under an
 	// id of its own, and the sessions that one was forked from, newest first (docs/integrations/paseo.md "Session
-	// IDs", #8131). The manager shows no archive record under one of them: the conversation was listed under it once,
-	// and its archived row repeated the row listed now. Set by the node.
+	// IDs", #8131); the transcripts a Claude desktop app session went on from, newest first, on the row of the one it
+	// runs now (#14394). The manager shows no archive record under one of them: the conversation was listed under it
+	// once, and its archived row repeated the row listed now. Set by the node.
 	Aliases []string `json:"aliases,omitempty"`
 	// BackgroundEnded retains recent shell / Monitor outcomes separately from Session.Background, so older clients keep
 	// counting only running work. Oldest first, at most eight; the node lists entries from the last day. Sparse storage
@@ -104,6 +109,109 @@ type SessionHierarchy struct {
 	// "context_breakdown" wire key.
 	ContextBreakdown *ContextBreakdown `json:"context_breakdown,omitempty"`
 	Deleted          bool              `json:"deleted,omitempty"` // Permanent manager tombstone; use Session.IsDeleted/SetDeleted.
+	// OutputTokens is cumulative generated output, not the latest context size or transcript revision.
+	// Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class.
+	OutputTokens int32 `json:"output_tokens,omitempty"`
+	// View is the session as every client draws it: one of five phases, why, whether its row counts in the Agents
+	// list's Needs you, and its rank (docs/protocol/agent-states.md "Five phases", #15397), encoded as the top-level
+	// "view" key. The manager computes it on the lists it publishes (assistant/agentview); state and status stay as
+	// they are for older clients. Here rather than on Session, which has no room left (TestSessionFitsItsSizeClass).
+	// Use Session.View / SetView.
+	View *agentviewwire.AgentView `json:"view,omitempty"`
+	// BotmuxExternalTrigger: on a botmux session whose botmux instance was probed and does not advertise ownerActor
+	// (an older botmux without GET /api/sessions/:id/turns or without actor:"owner"), sends go through the untrusted
+	// external-event trigger; clients show a one-line notice in the composer. Stored here so ordinary Session rows
+	// stay inside their 1,536-byte allocation size class; encoded as top-level "botmux_external_trigger".
+	BotmuxExternalTrigger bool `json:"botmux_external_trigger,omitempty"`
+	// BotmuxExternalTriggerReason says why, when BotmuxExternalTrigger is set: botmux needs an upgrade, or no BotMux
+	// Owner Union ID is set (proto.BotmuxTriggerOwnerUnset). Empty from an older node; encoded as top-level
+	// "botmux_external_trigger_reason".
+	BotmuxExternalTriggerReason BotmuxExternalTriggerReason `json:"botmux_external_trigger_reason,omitempty"`
+	// PromptCache is when the agent's prompt cache most likely expires and how much the next message writes to it
+	// again (#18249, NewPromptCache): set by the node on a Claude Code session whose context is at least
+	// PromptCacheMinTokens. Here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as
+	// top-level "prompt_cache". Use Session.PromptCache / SetPromptCache.
+	PromptCache *PromptCache `json:"prompt_cache,omitempty"`
+	// ContextSampleAt is the runtime request/reply sample behind ContextTokens, not a session revision time.
+	ContextSampleAt time.Time `json:"context_sample_at,omitzero"`
+	// Routes lists the Persona-side routes reaching this session when more than one exists on its computer (#12604).
+	// Stored here so ordinary single-route rows stay inside Session's 1,536-byte allocation size class; encoded as
+	// the top-level "routes" key. Use Session.Routes / SetRoutes.
+	Routes []SessionRoute `json:"routes,omitempty"`
+	// RouteLease is the devices manager's current write lease for this session when more than one route exists
+	// or when an owner pin is unavailable (#12604). Stored here so ordinary single-route rows stay inside Session's
+	// 1,536-byte allocation size class; encoded as the top-level "route_lease" key. Use Session.RouteLease / SetRouteLease.
+	RouteLease *SessionRouteLease `json:"route_lease,omitempty"`
+	// ExternalTurn reports that the session's active turn was started outside Persona (e.g. a desktop app or direct
+	// terminal input, #12604). Stored here so ordinary rows stay inside Session's 1,536-byte allocation size class;
+	// encoded as the top-level "external_turn" key only when true. Use Session.ExternalTurn / SetExternalTurn.
+	ExternalTurn bool `json:"external_turn,omitempty"`
+	// ArchiveSource records who or what archived the session (docs/protocol/protocol.md "Agent session archives").
+	// Stored here so ordinary rows stay inside Session's 1,536-byte allocation size class; encoded as the top-level
+	// "archive_source" key only when set. Use Session.ArchiveSource / SetArchiveSource.
+	ArchiveSource *ArchiveSource `json:"archive_source,omitempty"`
+	// AgentIntroduced marks Agent-introduced sessions (#19545); encoded as top-level "agent_introduced" when true.
+	AgentIntroduced bool `json:"agent_introduced,omitempty"`
+	// TopicSummary carries the lightweight Conversation Topics rollup on assistant conversation list rows when a
+	// durable board exists (#18847 Phase 2). Stored here so ordinary Session rows stay inside their 1,536-byte
+	// allocation size class; encoded as top-level "topic_summary" only when non-nil. Use Session.TopicSummary /
+	// SetTopicSummary.
+	TopicSummary *ConversationTopicSummary `json:"topic_summary,omitempty"`
+	// ExecutionMachineID is the physical computer running a logical conversation's active segment when it differs from
+	// MachineID (cross-machine switch or automatic failover). Empty when running on MachineID or not a switched logical
+	// conversation. Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as
+	// top-level "execution_machine_id" only when set. Use Session.ExecutionMachineID / SetExecutionMachineID.
+	ExecutionMachineID wireids.MachineID `json:"execution_machine_id,omitempty"`
+}
+
+// ConversationTopicSummary is the lightweight Conversation Topics rollup attached to an assistant conversation row
+// when a durable review board exists for that logical conversation (#18847 Phase 2). Omitted when no board exists or
+// when the manager/store cannot provide topic summaries, so ordinary short chats stay quiet and unknown/older peers
+// are never misreported as having zero needs_action topics.
+type ConversationTopicSummary struct {
+	NeedsAction int    `json:"needs_action"`
+	HandedOff   int    `json:"handed_off,omitempty"`
+	Resolved    int    `json:"resolved,omitempty"`
+	Total       int    `json:"total"`
+	Freshness   string `json:"freshness"`
+	Version     int64  `json:"version,omitempty"`
+}
+
+// Clone returns an independent copy of c, or nil when c is nil.
+func (c *ConversationTopicSummary) Clone() *ConversationTopicSummary {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
+}
+
+// Equal reports whether c and other describe the same topic summary.
+func (c *ConversationTopicSummary) Equal(other *ConversationTopicSummary) bool {
+	if c == nil || other == nil {
+		return c == other
+	}
+	return *c == *other
+}
+
+// View is the session's five-phase view, nil from a hub that does not send one (FeatureAgentView) and on a row the
+// manager did not compute it for. Shared with the row's other copies: not to be modified in place.
+func (s *Session) View() *agentviewwire.AgentView {
+	if s.Hierarchy == nil {
+		return nil
+	}
+	return s.Hierarchy.View
+}
+
+// SetView replaces the session's view without changing other copies of the row; nil takes it away. The view is
+// shared from then on: the caller does not change it after.
+func (s *Session) SetView(v *agentviewwire.AgentView) {
+	if v == nil && s.View() == nil {
+		return
+	}
+	h := s.hierarchy()
+	h.View = v
+	s.setHierarchy(h)
 }
 
 // ContextBreakdown returns the session's structured context window breakdown, or nil when unavailable.
@@ -194,11 +302,55 @@ type SessionChildren struct {
 }
 
 func (h *SessionHierarchy) empty() bool {
-	return !h.HiddenByDirectory && h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
+	return h.QuotaScope == "" && !h.HiddenByDirectory && h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
 		h.FoldedUnder == "" && h.FoldedUnderMachineID == "" && h.FoldedAs == "" && h.FoldedSide == "" &&
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
-		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && !h.Deleted
+		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && h.TopicSummary == nil && h.ExecutionMachineID == ""
+}
+
+// OutputTokensValue is the cumulative generated output recorded for the row.
+func (s Session) OutputTokensValue() int32 {
+	if s.Hierarchy == nil {
+		return 0
+	}
+	return s.Hierarchy.OutputTokens
+}
+
+// SetOutputTokens records cumulative generated output without growing the ordinary Session row.
+func (s *Session) SetOutputTokens(n int) {
+	if s.OutputTokensValue() == Tokens32(n) {
+		return
+	}
+	h := s.hierarchy()
+	h.OutputTokens = Tokens32(n)
+	s.setHierarchy(h)
+}
+
+// BotmuxExternalTrigger reports whether this botmux session's sends fall back to the untrusted external-event trigger.
+func (s *Session) BotmuxExternalTrigger() bool {
+	return s.Hierarchy != nil && s.Hierarchy.BotmuxExternalTrigger
+}
+
+// BotmuxExternalTriggerReason says why this botmux session's sends fall back to the external-event trigger, "" when
+// they do not or the node did not say.
+func (s *Session) BotmuxExternalTriggerReason() BotmuxExternalTriggerReason {
+	if s.Hierarchy == nil {
+		return ""
+	}
+	return s.Hierarchy.BotmuxExternalTriggerReason
+}
+
+// SetBotmuxExternalTrigger updates the sparse external-trigger flag without mutating shared copies of the row. A
+// reason other than "" sets the flag and says why; "" clears both.
+func (s *Session) SetBotmuxExternalTrigger(reason BotmuxExternalTriggerReason) {
+	if s.BotmuxExternalTrigger() == (reason != "") && s.BotmuxExternalTriggerReason() == reason {
+		return
+	}
+	h := s.hierarchy()
+	h.BotmuxExternalTrigger, h.BotmuxExternalTriggerReason = reason != "", reason
+	s.setHierarchy(h)
 }
 
 // HiddenByDirectory reports the manager's directory visibility without growing every session row.
@@ -248,6 +400,10 @@ func (s *Session) hierarchy() SessionHierarchy {
 	h.Aliases = slices.Clone(h.Aliases)
 	h.BackgroundEnded = slices.Clone(h.BackgroundEnded)
 	h.ContextBreakdown = h.ContextBreakdown.Clone()
+	h.Routes = slices.Clone(h.Routes)
+	h.RouteLease = h.RouteLease.Clone()
+	h.ArchiveSource = h.ArchiveSource.Clone()
+	h.TopicSummary = h.TopicSummary.Clone()
 	return h
 }
 
@@ -299,6 +455,22 @@ func (s *Session) StartedAt() time.Time {
 		return time.Time{}
 	}
 	return s.Hierarchy.StartedAt
+}
+
+// QuotaScope identifies the node's execution account instance for a limited turn.
+func (s *Session) QuotaScope() string {
+	if s.Hierarchy == nil {
+		return ""
+	}
+	return s.Hierarchy.QuotaScope
+}
+
+func (s *Session) SetQuotaScope(scope string) {
+	if s.QuotaScope() != scope {
+		h := s.hierarchy()
+		h.QuotaScope = scope
+		s.setHierarchy(h)
+	}
 }
 
 // CreationID is the identity the node recorded for an assistant-dispatched start; "" for any other session.
@@ -452,6 +624,25 @@ func (s *Session) SetEngineHistory(legs []EngineLeg) {
 	s.setHierarchy(h)
 }
 
+// ConversationID is the machine-local ID used for archive and deletion records.
+// An identified Antigravity pane lists its conversation's own ID first among its aliases.
+// Other rows, including panes from older nodes without aliases, use their exact session ID.
+func (s *Session) ConversationID() string {
+	if aliases := s.Aliases(); s.Agent == "agy" && s.PaneID != "" && len(aliases) > 0 {
+		return aliases[0]
+	}
+	return s.SessionID
+}
+
+// SessionNamesID reports whether row is id or names id as another of its machine-known ids.
+// Node existence probes and manager inventory matching share this exact alias contract.
+func SessionNamesID(row Session, id string) bool {
+	if row.SessionID == id {
+		return true
+	}
+	return slices.Contains(row.Aliases(), id)
+}
+
 // Aliases are the other session ids the row's conversation is known by on its machine (SessionHierarchy.Aliases);
 // nil when none. Shared with the row's other copies: not to be changed.
 func (s *Session) Aliases() []string {
@@ -545,4 +736,83 @@ func (s *Session) FoldedState() string {
 		return StateUnread
 	}
 	return s.State
+}
+
+// ContextSampleTime is the runtime sample behind ContextTokens; zero means an older or unmeasured peer.
+func (s Session) ContextSampleTime() time.Time {
+	if s.Hierarchy == nil {
+		return time.Time{}
+	}
+	return s.Hierarchy.ContextSampleAt
+}
+
+// SetContextSampleTime replaces request sampling evidence without mutating shared row copies.
+func (s *Session) SetContextSampleTime(at time.Time) {
+	if s.ContextSampleTime().Equal(at) {
+		return
+	}
+	h := s.hierarchy()
+	h.ContextSampleAt = time.Time{}
+	if !at.IsZero() {
+		at = at.UTC()
+		h.ContextSampleAt = at
+	}
+	s.setHierarchy(h)
+}
+
+func (s *Session) AgentIntroduced() bool { return s.Hierarchy != nil && s.Hierarchy.AgentIntroduced }
+
+func (s *Session) SetAgentIntroduced(introduced bool) {
+	if s.AgentIntroduced() == introduced {
+		return
+	}
+	h := s.hierarchy()
+	h.AgentIntroduced = introduced
+	s.setHierarchy(h)
+}
+
+// IsAgentIntroduced reports explicit agent_introduced or subagent/child ancestry (#19545).
+func (s *Session) IsAgentIntroduced() bool {
+	return s != nil && (s.AgentIntroduced() || s.IsSubagent || s.IsCodexSubagent() ||
+		s.ParentSessionID != "" || s.AskingParentSessionID() != "" ||
+		s.SubagentOrigin() != "" || (s.RootSessionID != "" && s.RootSessionID != s.SessionID))
+}
+
+// TopicSummary returns the lightweight Conversation Topics rollup for an assistant conversation row, or nil when no
+// durable board exists or topic summaries are unavailable. Shared with other copies of the row: do not mutate in place.
+func (s *Session) TopicSummary() *ConversationTopicSummary {
+	if s.Hierarchy == nil {
+		return nil
+	}
+	return s.Hierarchy.TopicSummary
+}
+
+// SetTopicSummary replaces the sparse Conversation Topics summary without mutating shared copies of the row.
+func (s *Session) SetTopicSummary(summary *ConversationTopicSummary) {
+	if s.TopicSummary().Equal(summary) {
+		return
+	}
+	h := s.hierarchy()
+	h.TopicSummary = summary.Clone()
+	s.setHierarchy(h)
+}
+
+// ExecutionMachineID is the physical computer running a logical conversation's active segment when it differs from
+// MachineID (SessionHierarchy.ExecutionMachineID); "" when running on MachineID or not switched across computers.
+func (s *Session) ExecutionMachineID() wireids.MachineID {
+	if s.Hierarchy == nil {
+		return ""
+	}
+	return s.Hierarchy.ExecutionMachineID
+}
+
+// SetExecutionMachineID records the active segment's physical computer when it differs from MachineID ("" to clear),
+// using copy-on-write so shared Session copies are never mutated in place.
+func (s *Session) SetExecutionMachineID(id wireids.MachineID) {
+	if s.ExecutionMachineID() == id {
+		return
+	}
+	h := s.hierarchy()
+	h.ExecutionMachineID = id
+	s.setHierarchy(h)
 }

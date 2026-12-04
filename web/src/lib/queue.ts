@@ -2,7 +2,8 @@
 // Claude and re-queues the others, in order (POST …/queue {keep}, node editQueue; iOS QueueStrip / editQueued).
 import { t } from "../i18n";
 import { quotePath } from "./attachments";
-import { CONTEXT_RE } from "./compatibility";
+import { replaceContextBlocks } from "./compatibility";
+import { unescapeContextBody } from "./context-body";
 import { parseUserText, tagAttrs, type AttachedFile } from "./turns";
 
 /** The order to re-queue in when message `index` moves `by` places (−1 up, +1 down; #6088): every message, that one moved.
@@ -34,6 +35,7 @@ function normalize(s: string): string {
 export interface QueuedParts {
   /** What was typed, without Claude's `[Image #n]` placeholders, the tags or the stand-in words of a message with no words. */
   text: string;
+  inlineTrailer?: string;
   /** Paths, on the session's machine, of the photos it was sent with (`<attached_images>`). */
   photos: string[];
   /** Files it carries as <persona-file> tags (a video or a file sent from the phone). */
@@ -87,16 +89,16 @@ const IMAGES_BLOCK = /<attached_images>([\s\S]*?)<\/attached_images>/g;
  */
 export function parseQueued(raw: string, photosBeside = 0): QueuedParts {
   const contexts: QueuedContext[] = [];
-  let rest = raw.replace(CONTEXT_RE, (_, attrs: string, body: string) => {
-    const { kind = "context", title = "", url = "", ...extra } = tagAttrs(attrs);
+  let rest = replaceContextBlocks(raw, (block) => {
+    const { kind = "context", title = "", url = "", ...extra } = tagAttrs(block.attrs);
     if (kind === "skill-instructions") return "";
-    contexts.push({ kind, title, url, text: body.trim(), ...(Object.keys(extra).length ? { attrs: extra } : {}) });
+    contexts.push({ kind, title, url, text: unescapeContextBody(block.body).trim(), ...(Object.keys(extra).length ? { attrs: extra } : {}) });
     return "";
   });
   rest = rest.replace(IMAGES_BLOCK, (_, body: string) => `<attached_images>${body.replace(/^\s*path: ?/gm, "")}</attached_images>`);
-  const { text, files, photos } = parseUserText(rest);
+  const { text, files, photos, inlineTrailer } = parseUserText(rest);
   const carried = photosBeside + photos.length + files.length + contexts.length > 0;
-  return { text: carried && isStandIn(text) ? "" : text, photos, files, contexts };
+  return { text: carried && isStandIn(text) ? "" : text, photos, files, contexts, ...(inlineTrailer ? { inlineTrailer } : {}) };
 }
 
 function isStandIn(text: string): boolean {

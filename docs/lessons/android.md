@@ -290,6 +290,19 @@ session-list metadata updates should not prefetch every recent chat's message bo
 observers and reuse immutable transcript projections across metadata-only events; background allocation can make the UI
 thread wait for garbage collection even when parsing itself runs on an IO dispatcher.
 
+## A read per watched row on every hint multiplies with the hub's activity (#19735)
+
+Bound-agent metadata answered each `sessions_list` hint by re-reading every watched agent's complete row, one request each, and
+the Inbox answered each `inbox` push with the whole list. Neither depended on what the person did: any agent running on the hub
+sent hints every few seconds, and the chat page stayed composed (still watching) while the process lived on in the background.
+A phone ended up making about seven `GET /api/v1/sessions` per hint and ~2.5 MB Inbox reads per push, reclaiming 100+ MB every
+few seconds, and ran out of its 256 MiB heap wherever the next large decode happened to be; the crash stacks named unrelated code.
+Follow a hint with one changes-only read since a revision you hold and re-read only the rows it names; follow a list with its
+delta protocol where the hub has one (`since` for sessions and the Inbox). Count requests per hint in a test (a fake that counts
+reads, many hints, a few watched rows): that is what regressed, not any single response. `largeHeap` would only have moved the limit.
+When adding a defaulted method to a transport interface, look for `object : X by delegate` fakes that override the old method: the
+new default runs on the delegate and bypasses the override.
+
 ## Installed extension details need their own dependency metadata (#1315)
 
 Decoding dependency and pack fields in an installation preview does not retain them in the installed detail's separate
@@ -428,6 +441,7 @@ Pitfalls in the new multi-module Android App (`android/`, `docs/android/android.
 - The blurred top edge reaches 28dp below the bar, and a plain `JPage` draws it all the time. Controls kept still at the content top (the to-dos List / Calendar and Day / Week / Month toggles) sat inside that band; on a phone some frames drew it at full strength to a hard line, hiding the top half of their text (#6159). Robolectric does not render the blur, so screenshots there look fine. Pass `JPage(underTop = …)` with what can actually be under the bar.
 - Haze blurs content at about 0.78× resolution by default. Pages with many overlays (chat top bar, task bar, status row, input bar) doubled frame time on a phone. Setting `LocalHazePerformanceMode`
   to `Performance` (0.25×) produced no visible screenshot difference (`PersonaTheme`). The simulator GPU is emulated; glass takes over 100 ms per frame. Measure performance only on physical devices (`scripts/diag/android_scroll_perf.py`).
+- `am start -W` can exit successfully while reporting `Status: timeout` (#21885). Check the launch report before resetting frame counters or swiping, so frames from another screen do not enter the requested scenario's report.
 - Several causes of Android page-switch flicker (isolated frame by frame 2026-11-01): ① Nav3 `NavDisplay` composes only the current tab; changing `key(selected)` rebuilds the whole page, flashing empty state, spinner,
   and "No messages yet" in sequence. Keep visited tabs composed but unplaced while hidden, and disable their back handling with `rememberNavigationEventDispatcherOwner(enabled = false)`.
   ② Measuring overlay height in `onSizeChanged` and writing it to state leaves no space on the first frame; the title jumps down from below the status bar. Measure in one pass with `SubcomposeLayout` (`PageFrame`).
@@ -1070,6 +1084,21 @@ status through service wrappers: merge returned rows into the prior list by mach
 prior rows until a complete refresh. Translate the identities in partial results just as in successful ones. A malformed
 or missing workspace list is a failure, not evidence that every workspace disappeared.
 
+## Never copy the whole chat per item of a batch, and bound chats nobody watches (#21189)
+
+A phone ran out of its 256 MiB heap in `ContinuityReducer.merge`, which copied the whole chat once per changed fold and once
+per work item of every batch (`for (old in byId.values.toList())` inside both loops), besides a copy of the map, of every
+item for the promotion evidence and of every promoted item on every merge. A running agent's pushes made it thousands of
+items, and up to 64 chats stayed in memory, the closed ones still subscribed or awaiting a transcript. Rewrite such loops as one
+pass with an iterator's `remove`, skip work that has no evidence, and keep the old implementation in the tests as a reference
+(`LegacyContinuityReducer`, `ContinuityMergeEquivalenceTest`) with an allocation budget (`ContinuityMergeBudgetTest`, thread
+allocated bytes). Bound what no page shows: an unobserved chat keeps its newest items with `hasMore` true, never cut inside a
+seq or a fold, never while an older page or range is on its way (it would land below the window and leave a hole).
+
+The same phone still read the 2.37 MB Inbox about 1.5 times a minute after #19756: the held cursor was dropped on every
+`managers` push, and the hub sends one whenever a "Needs you" count moves. A push that can mean "nothing you hold changed"
+needs a cheap check (whom the merged list asks) before throwing away a delta cursor. `largeHeap` would only have moved the limit.
+
 ## The NDK prebuilt host directory follows the OS (#9327)
 
 Choose `darwin-x86_64` on macOS and `linux-x86_64` on Linux for the release `llvm-readelf` check and the Gradle `ndkHost` / `ndkTools` inputs; NDK 29 has no `linux-x86_64` tree on a Mac, so a hard-coded path fails that check after the libraries build.
@@ -1092,3 +1121,20 @@ buttons' `getUnclippedBoundsInRoot()`, in every style and with a one-button stat
 (`softWrap = false`), cut or not. Draw each language at each text size (`LocalDensity` with the font scale, not the configuration). To
 draw `main` for a side-by-side, run a shots test that does not name the new token in a worktree of `main`: the same file draws both
 sides, and `android_shots_diff.py` shows a phone's pictures identical and the difference on a wide one only inside the bar.
+
+## PICO Space Pro: engine classes are on the headset, optional hardware stays optional, and API 37 builds (#21529)
+
+- **PICO ECS code runs only on a headset.** The Spatial SDK jars (`com.pico.spatial:core` and `ui-foundation` 6.3.4) reference
+  engine bindings (`com.pico.spatial.foundation.extensions.*`) that no Maven artifact contains: PICO OS provides them at run time.
+  `Entity` and `SpatialViewContent` also check they are on the main thread. Keep what a scene should look like in a pure model
+  (`VoiceOrbVisuals`) that JVM tests pin, make the ECS glue (`VoiceOrbScene`) idempotent because `SpatialView`'s `update` runs on
+  every recomposition, and catch `ResourceLoadingException` from every resource factory with a flat fallback.
+- **compileSdk 37 with PICO Spatial BOM 6.3.4 builds**: `:spacepro` went from `compileSdk = 35` to 37 for
+  `androidx.appfunctions` 1.0.0 (its `AppFunctionManager` references API 37.0 classes, so 36 is not enough) and the PICO aars,
+  lint, unit tests and R8 were all fine; `minSdk`/`targetSdk` stay 35. The platform package is `android-37.0`.
+- **Optional hardware stays optional in the merged manifest.** Declare a feature you only use when present (such as
+  `android.hardware.camera.any` for `:spacepro`'s photos) with `android:required="false"` yourself instead of trusting the
+  dependencies to stay quiet: the `CAMERA` permission alone implies a camera, and any aar can add a `<uses-feature>`. Check the
+  result with `aapt2 dump badging` (`uses-feature-not-required`) and `build/outputs/logs/manifest-merger-*-report.txt`.
+- **`:spacepro` treats a dropped must-use result as a compile error** (`configureReturnValueChecks()`): a `runCatching { … }`
+  statement or `list.add(x)` at the end of a `Unit` lambda fails the build; write `val _ = …`.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,7 +25,7 @@ func (s *Service) runScheduledLimitRetry(ctx context.Context, w delayedWait, per
 	if w.Retry == nil || !waitForDelayedWait(ctx, w.At) {
 		return
 	}
-	durable := persisted || s.store != nil && s.store() != nil
+	durable := persisted || s.store() != nil
 	if durable && !persisted {
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := s.persistScheduledRetry(pctx, w)
@@ -143,7 +144,7 @@ func (s *Service) rearmScheduledLimitRetry(ctx context.Context, w delayedWait, p
 	}
 	s.logf("scheduled retry %s: %v", w.ID, why)
 	nextAt := delayedWaitRetryAt()
-	if persisted || s.store != nil && s.store() != nil {
+	if persisted || s.store() != nil {
 		rescheduled, err := s.rescheduleDelayedWait(ctx, w, nextAt, !persisted)
 		if err != nil {
 			s.logf("rearm scheduled retry %s: %v", w.ID, err)
@@ -176,11 +177,12 @@ func (s *Service) recoverScheduledLimitRetry(ctx context.Context, w delayedWait)
 	}
 	name := run.RefID
 	space, text := "", "" // a task gone is named by its id, which says nothing
+	spaceKnown := false   // and is of no space we know
 	if sc, err := s.lockedSchedule(ctx); err == nil {
 		if i := sc.indexLocked(run.RefID); i >= 0 {
 			t := sc.tasks[i]
 			name = t.labelIn(s.lang(ctx))
-			space, text = t.Space, name
+			space, text, spaceKnown = t.Space, name, true
 		}
 		sc.mu.Unlock()
 	}
@@ -189,8 +191,29 @@ func (s *Service) recoverScheduledLimitRetry(ctx context.Context, w delayedWait)
 		if s.exitPolicy(ctx, text, run.SessionID, space).Redact {
 			name, _ = s.redactedNotice(ctx, s.lang(ctx), space)
 		}
-		s.push(withCard(ctx, cardScheduleLimitRetry), Notification{Subtitle: retry.MachineName, DeviceID: run.MachineID, SessionID: run.SessionID,
-			Title: i18n.T(s.lang(ctx), "assistant-schedule.run_failed", i18n.Args{"name": name}), Body: body})
+		retryTitle := i18n.T(s.lang(ctx), "assistant-schedule.run_failed", i18n.Args{"name": name})
+		notifID := "ntf_" + randomHex(8)
+		res, err := s.pushResult(withCard(ctx, cardScheduleLimitRetry), Notification{ID: notifID, Subtitle: retry.MachineName, DeviceID: run.MachineID, SessionID: run.SessionID,
+			Title: retryTitle, Body: body})
+		if err == nil {
+			s.recordNotification(ctx, notificationEntry{
+				id:         notifID,
+				kind:       assistantwire.NotificationKindRoutinePush,
+				source:     cardScheduleLimitRetry,
+				title:      retryTitle,
+				body:       body,
+				machineID:  run.MachineID,
+				sessionID:  run.SessionID,
+				taskID:     run.RefID,
+				taskTitle:  name,
+				runID:      run.ID,
+				runStatus:  assistantwire.NotificationRunStatusFailed,
+				space:      space,
+				spaceKnown: spaceKnown,
+				held:       res.Held,
+				heldReason: res.Reason,
+			})
+		}
 	}
 	if err := s.finishUnknownScheduledRetry(context.Background(), w.ID, w.Claim); err != nil {
 		s.logf("finish recovered scheduled retry %s: %v", w.ID, err)

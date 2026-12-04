@@ -86,6 +86,7 @@ func TestAssistantBypassCommandGate(t *testing.T) {
 		{"credential guard", proto.ModeBypass, "echo $EXAMPLE_TOKEN", true, false, "deny", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			needsLarkGateForCommand(t, tc.command)
 			n := codexTestNode(t)
 			fh := withFakeHub(t, n)
 			const sid = "11111111-1111-4111-8111-111111111111"
@@ -167,10 +168,10 @@ func TestAssistantBypassPreservesRuntimeSelection(t *testing.T) {
 }
 
 func TestAssistantBypassResumePersistsDefault(t *testing.T) {
-	fakeCodexHome(t, testThread)
-	n := codexTestNode(t)
-	withFakeHub(t, n)
+	n, trace := offlineCodexProcessTest(t, testThread)
+	n.configureCodex(proto.CodexConfig{})
 	cwd := t.TempDir()
+	writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
 	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: cwd})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -178,6 +179,7 @@ func TestAssistantBypassResumePersistsDefault(t *testing.T) {
 	if _, err := n.assistantSend(ctx, testThread, "", "", "next", nil, "", ""); err != nil {
 		t.Fatal(err)
 	}
+	requireOfflineCodexFrame(t, trace, "thread-resume", map[string]string{"threadId": testThread})
 	st, _ := n.state.get(testThread)
 	if st.AppMode != proto.ModeBypass {
 		t.Fatalf("resumed AppMode = %q, want bypassPermissions", st.AppMode)
@@ -352,6 +354,7 @@ func TestAssistantBypassReviewCommands(t *testing.T) {
 }
 
 func TestAssistantBypassCodexUnknownCommand(t *testing.T) {
+	needsLarkGate(t)
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	cwd := t.TempDir()
@@ -608,6 +611,7 @@ func TestAssistantBypassShellNames(t *testing.T) {
 
 func assertAssistantBypassClassification(t *testing.T, command string, cards int, gates ...proto.CommandGate) {
 	t.Helper()
+	needsLarkGateForCommand(t, command)
 
 	for _, adapter := range []string{"claude", "codex"} {
 		t.Run(adapter, func(t *testing.T) {
@@ -754,6 +758,7 @@ func TestAssistantBypassRespectsConfiguredAllowRules(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			needsLarkGateForCommand(t, tc.command)
 			n := codexTestNode(t)
 			fh := withFakeHub(t, n)
 			const sid = "22222222-2222-4222-8222-222222222222"

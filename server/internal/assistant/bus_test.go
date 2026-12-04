@@ -15,11 +15,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -28,13 +28,40 @@ func TestRoutesAreTheWireOnes(t *testing.T) {
 	needsLarkLayer(t)
 	s := newTestService(t, newFakeHub())
 	got, want := s.Routes(), slices.Concat(assistantwire.Routes, assistantwire.InboxRoutes)
-	if !s.recordingOn() { // the recording module's routes are served only with it (recording.go)
-		want = slices.DeleteFunc(want, func(r string) bool { return strings.Contains(r, " /api/v1/recordings") })
+	if !s.briefingOn() {
+		want = slices.DeleteFunc(want, func(r string) bool { return r == "POST /api/v1/later/{id}/handled" })
 	}
-	if !s.healthOn() { // the Health module's routes likewise (health_layer.go); workouts stay in the core
+	if !s.recordingOn() { // the recording module's routes are served only with it (recording.go)
 		want = slices.DeleteFunc(want, func(r string) bool {
-			return strings.Contains(r, " /api/v1/assistant/health/intake") ||
-				strings.Contains(r, " /api/v1/assistant/health/items") || strings.Contains(r, " /api/v1/assistant/health/water/")
+			// Stored photos' list and images are the core's own routes (kb_recording_media.go): they stay.
+			return strings.Contains(r, " /api/v1/recordings") && r != "GET /api/v1/recordings/{id}/photos" &&
+				r != "GET /api/v1/recordings/{id}/photos/{n}"
+		})
+	}
+	if !s.healthOn() { // the Health module's routes likewise (health_layer.go); Tell Health and workouts stay in the core
+		want = slices.DeleteFunc(want, func(r string) bool {
+			// Every /health route is the module's except the core's own Tell Health (health_tell.go) and workout
+			// upload (workouts.go); the archive routes (assistantwire/health_intake.go) go with the module too.
+			_, path, _ := strings.Cut(r, " ")
+			return strings.HasPrefix(path, "/api/v1/assistant/health/") &&
+				path != "/api/v1/assistant/health/tell" && path != "/api/v1/assistant/health/workouts"
+		})
+	}
+	if !s.modules.Loaded("weekly-review") { // the weekly review's routes are its module's (internal/modules/weekly-review)
+		want = slices.DeleteFunc(want, func(r string) bool {
+			return strings.Contains(r, " /api/v1/weekly-review")
+		})
+	}
+	if !s.modules.Loaded("personal-todos") {
+		want = slices.DeleteFunc(want, func(r string) bool {
+			_, path, _ := strings.Cut(r, " ")
+			return strings.HasPrefix(path, modapi.PersonalTodosPath+"/")
+		})
+	}
+	if !s.modules.Loaded("task-workspace") {
+		want = slices.DeleteFunc(want, func(r string) bool {
+			_, path, _ := strings.Cut(r, " ")
+			return strings.HasPrefix(path, modapi.TaskWorkspacePath+"/")
 		})
 	}
 	slices.Sort(got)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -503,12 +504,18 @@ func (h *hubFixture) hubUpload(id string, rev int, fields map[string]any) map[st
 // open opens recording id's socket and starts it at at: ready is its first frame.
 func (h *hubFixture) open(id string, at float64, timeline any) (*testPhone, map[string]any) {
 	h.t.Helper()
-	p := dialPhone(h.t, h.sockets, id)
 	start := map[string]any{"type": "start", "at": at}
 	if timeline != nil {
 		start["timeline"] = timeline
 	}
-	p.send(start)
+	raw, err := json.Marshal(start)
+	if err != nil {
+		h.t.Fatalf("marshal start: %v", err)
+	}
+	p := dialPhone(h.t, h.sockets, id)
+	if err := p.c.Write(context.Background(), websocket.MessageText, raw); err != nil {
+		h.t.Fatalf("send start: %v", err)
+	}
 	ready := p.wait("ready", 1)
 	return p, ready
 }
@@ -522,16 +529,16 @@ func (h *hubFixture) transcription(id string) map[string]any {
 }
 
 // lines are recording id's live log as texts and sources.
-func (h *hubFixture) lines(id string) []kb.LiveSegment {
+func (h *hubFixture) lines(id string) []recordingwire.LiveSegment {
 	h.t.Helper()
-	l, _, err := h.engine().LiveRead(id)
+	l, _, err := recW(h.engine()).LiveRead(id)
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	return l.Segments
 }
 
-func lineTexts(segs []kb.LiveSegment) []string {
+func lineTexts(segs []recordingwire.LiveSegment) []string {
 	out := make([]string, 0, len(segs))
 	for _, sg := range segs {
 		out = append(out, sg.Text)

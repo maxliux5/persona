@@ -24,6 +24,7 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -32,6 +33,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +44,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.json.JsonObject
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -53,7 +56,10 @@ import persona.core.contracts.FeedResponse
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.LnModeResponse
 import persona.core.contracts.Machine
+import persona.core.contracts.PushIntercept
+import persona.core.contracts.PushInterceptsResponse
 import persona.core.contracts.QueueEdit
 import persona.core.contracts.Resolution
 import persona.core.contracts.ServerEvent
@@ -81,9 +87,13 @@ import persona.core.contracts.api.ScheduledTask
 import persona.core.contracts.api.SessionsRepository
 import persona.core.contracts.api.TasksApi
 import persona.core.designsystem.AppStyle
+import persona.core.designsystem.HomeChrome
 import persona.core.designsystem.JChipTokens
+import persona.core.designsystem.LocalHomeChrome
+import persona.core.designsystem.NavItem
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
+import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.tasks.TasksStore
 import java.io.File
 import java.time.Instant
@@ -278,22 +288,55 @@ class ChatBottomChromeCompactTest {
                 settle()
             }
             val trayBar = rule.onNodeWithTag("assistant-tray-bar").getUnclippedBoundsInRoot()
+            val trayEntry = rule.onNodeWithTag("assistant-entry-needs").getUnclippedBoundsInRoot()
+            val trayEntryTouch = rule.onNodeWithTag("assistant-entry-needs").fetchSemanticsNode().touchBoundsInRoot
             val queueItem = rule.onNodeWithContentDescription("Item 1: Check the release checklist and regression results").getUnclippedBoundsInRoot()
             val field = rule.onNode(hasSetTextAction()).getUnclippedBoundsInRoot()
-            val add = rule.onNodeWithContentDescription("Add attachments and quick messages").getUnclippedBoundsInRoot()
+            val addNode = rule.onNodeWithContentDescription("Add attachments and quick messages")
+            val add = addNode.getUnclippedBoundsInRoot()
+            val addTouch = addNode.fetchSemanticsNode().touchBoundsInRoot
             val root = rule.onNodeWithTag("bottom-chrome-shot").getUnclippedBoundsInRoot()
+            val minTouchPx = with(rule.density) { Tokens.MinTouch.android.toPx() }
+
+            // Tray bar height matches the visible entry pill (no +6/+9dp minimumInteractiveComponentSize layout bloat).
+            assertEquals("$s dark=$isDark: tray bar matches visible entry height", trayEntry.height.value, trayBar.height.value, 0.5f)
+            assertTrue("$s dark=$isDark: tray bar height (${trayBar.height}) < 48dp", trayBar.height < Tokens.MinTouch.android)
+            assertTrue("$s dark=$isDark: tray entry keeps 48dp touch height", trayEntryTouch.height >= minTouchPx - 0.5f)
 
             assertTrue("$s dark=$isDark: tray bar above queue row", trayBar.bottom <= queueItem.top)
             assertTrue("$s dark=$isDark: queue row above input field", queueItem.bottom <= field.top)
             assertTrue("$s dark=$isDark: input field above bottom toolbar", field.bottom <= add.top)
-            assertTrue("$s dark=$isDark: add button touch height >= 48dp", add.height >= Tokens.MinTouch.android)
+            assertTrue("$s dark=$isDark: add button touch width >= 48dp", addTouch.width >= minTouchPx - 0.5f)
+            assertTrue("$s dark=$isDark: add button touch height >= 48dp", addTouch.height >= minTouchPx - 0.5f)
+            if (s != AppStyle.Glass) {
+                val launcherChip = rule.onNodeWithText("Default: agy").getUnclippedBoundsInRoot()
+                val launcherTouch = rule.onNodeWithText("Default: agy").fetchSemanticsNode().touchBoundsInRoot
+                val modeChip = rule.onNodeWithTag("chat-composer-mode-hint").getUnclippedBoundsInRoot()
+                val queueToLauncher = launcherChip.top - queueItem.bottom
+                val chipRowToFieldText = field.top - launcherChip.bottom
+                assertTrue("$s dark=$isDark: launcher meta chip (${launcherChip.height}) is slimmer than 36dp JChip and >= ${Tokens.Size.wellXS}",
+                    launcherChip.height < JChipTokens.height && launcherChip.height >= Tokens.Size.wellXS - 0.5.dp)
+                assertEquals("$s dark=$isDark: mode hint chip matches launcher visual height", launcherChip.height.value, modeChip.height.value, 0.5f)
+                assertTrue("$s dark=$isDark: launcher chip keeps 48dp touch height", launcherTouch.height >= minTouchPx - 0.5f)
+                // Queue row bottom includes 2dp card bottom + 2dp strip bottom + 4dp composer top = 8dp (down from 14-16dp).
+                assertTrue("$s dark=$isDark: queue-to-launcher gap ($queueToLauncher) in 4..9dp", queueToLauncher in 4.dp..9.dp)
+                // Launcher and mode chips share one flush row with matching top/bottom visual bounds (#13661) and no 48dp box bloat.
+                assertEquals("$s dark=$isDark: launcher and mode chips align on top edge", launcherChip.top.value, modeChip.top.value, 0.5f)
+                assertEquals("$s dark=$isDark: launcher and mode chips align on bottom edge", launcherChip.bottom.value, modeChip.bottom.value, 0.5f)
+                assertTrue("$s dark=$isDark: mode chip sits beside launcher without overlap", modeChip.left >= launcherChip.right + Tokens.Space.s - 0.5.dp)
+                assertTrue("$s dark=$isDark: chip row sits tight above input field ($chipRowToFieldText)", chipRowToFieldText in 4.dp..20.dp)
+                // Expanded toolbar uses 36dp vertical layout box with 4dp top/bottom breathing room and 48dp width.
+                assertEquals("$s dark=$isDark: toolbar button height is balanced 36dp", JChipTokens.height.value, add.height.value, 0.5f)
+                assertEquals("$s dark=$isDark: toolbar button width stays 48dp", Tokens.MinTouch.android.value, add.width.value, 0.5f)
+                assertTrue("$s dark=$isDark: toolbar keeps >= 4dp bottom breathing room above keyboard", root.bottom - add.bottom >= Tokens.Space.xs - 0.5.dp)
+            }
             val minQueueRow = if (s == AppStyle.Glass) JChipTokens.height else Tokens.Size.slimBar
             assertTrue("$s dark=$isDark: queue row height >= $minQueueRow", queueItem.height >= minQueueRow)
             assertTrue("$s dark=$isDark: toolbar stays inside viewport", add.bottom <= root.bottom)
 
-            // Total bottom chrome height stays well below 45% of 760dp (342dp), even with expanded toolbar + chips + queue.
+            // Total bottom chrome height drops further once 48dp layout-box bloat is removed.
             val totalChrome = root.bottom - trayBar.top
-            val maxAllowed = if (s == AppStyle.Glass) 295.dp else 335.dp
+            val maxAllowed = if (s == AppStyle.Glass) 275.dp else 285.dp
             assertTrue("$s dark=$isDark: total bottom chrome ($totalChrome) <= $maxAllowed", totalChrome <= maxAllowed)
 
             // Transcript remains clearly visible above the bottom stack.
@@ -342,6 +385,344 @@ class ChatBottomChromeCompactTest {
             assertTrue("$s IME: bottom toolbar stays inside viewport", add.bottom <= root.bottom)
             rule.onNodeWithContentDescription("Add attachments and quick messages").assertIsDisplayed()
             saveShot("stacked-ime-${s.name.lowercase()}-dark")
+        }
+    }
+
+    @Test
+    fun noQueueBottomChromeMaintainsTightSurfaceGapsAcrossStyles() {
+        val idlePersona = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"computer-a","session_id":"main","title":"Persona","assistant":true,"agent":"claude",
+                "launcher":"agy","permission_mode":"default","status":"idle","state":"idle"}""",
+        )
+        val noQueueSessions = object : SessionsRepository {
+            override val sessions = MutableStateFlow(listOf(idlePersona, running, blocked))
+            override val machines = MutableStateFlow(listOf(Machine("computer-a", "Computer A", online = true)))
+            override suspend fun refresh() = Unit
+        }
+        val tasks = TasksStore(api, connection, scope).also { it.reloadTodos() }
+        var style by mutableStateOf(AppStyle.Brief)
+        val composer = ChatComposerState().apply {
+            focused = true
+            value = TextFieldValue("")
+        }
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            PersonaTheme(darkTheme = true, reduceMotion = true, style = style) {
+                Box(
+                    Modifier.width(400.dp).height(760.dp)
+                        .background(PersonaTheme.palette.background)
+                        .testTag("bottom-chrome-shot"),
+                ) {
+                    key(style) {
+                        ChatScreen(
+                            main, chats, sender, interactions, noQueueSessions, {},
+                            chrome = ChatChromeBindings(
+                                actions = actions,
+                                connection = connection,
+                                tasks = tasks,
+                                assistantManagement = management,
+                                onOpenSession = {},
+                            ),
+                            renderStyle = ChatRenderStyle.Assistant,
+                            embedded = true,
+                            showTopBar = false,
+                            composerState = composer,
+                        )
+                    }
+                }
+            }
+        }
+        settle()
+        rule.waitUntil(10_000) { rule.onAllNodesWithTag("assistant-tray-bar").fetchSemanticsNodes().isNotEmpty() }
+
+        val minTouchPx = with(rule.density) { Tokens.MinTouch.android.toPx() }
+        for (s in AppStyle.entries) {
+            style = s
+            settle()
+            rule.onNode(hasSetTextAction()).performClick()
+            settle()
+            val trayEntry = rule.onNodeWithTag("assistant-entry-needs").getUnclippedBoundsInRoot()
+            val field = rule.onNode(hasSetTextAction()).getUnclippedBoundsInRoot()
+            val addNode = rule.onNodeWithContentDescription("Add attachments and quick messages")
+            val add = addNode.getUnclippedBoundsInRoot()
+            val addTouch = addNode.fetchSemanticsNode().touchBoundsInRoot
+
+            assertTrue("$s no-queue: add button keeps 48dp touch height", addTouch.height >= minTouchPx - 0.5f)
+            assertTrue("$s no-queue: input sits above toolbar without overlap", field.bottom <= add.top)
+
+            if (s != AppStyle.Glass) {
+                val launcher = rule.onNodeWithText("Default: agy").getUnclippedBoundsInRoot()
+                val trayToLauncher = launcher.top - trayEntry.bottom
+                // Exact surface gap: AssistantTrays bottom (2dp) + ComposerFrame top (4dp) = 6dp (down from 16dp).
+                assertTrue("$s no-queue: tray-to-launcher visible gap ($trayToLauncher) in 4..6.5dp", trayToLauncher in 4.dp..6.5.dp)
+                // Launcher chip sits directly above input (no modeHint): gap from chip bottom to field text top stays tight
+                // (4dp accessory bottom + input box vertical centering ~12-14dp = <= 20dp, down from ~26dp).
+                val launcherToFieldText = field.top - launcher.bottom
+                assertTrue("$s no-queue: launcher-to-field gap ($launcherToFieldText) <= 20dp", launcherToFieldText in 4.dp..20.dp)
+            } else {
+                // Glass has no accessory chip: tray capsule sits 6dp above the composer card, keeping tray-to-field-text <= 26dp
+                // (down from ~33dp before removing the capsule's +9dp touch-box padding) while preserving 44dp field / 4dp fieldBottom.
+                val trayToFieldText = field.top - trayEntry.bottom
+                assertTrue("$s no-queue: tray-to-field gap ($trayToFieldText) in 6..26dp", trayToFieldText in 6.dp..26.dp)
+            }
+            saveShot("no-queue-open-${s.name.lowercase()}-dark")
+        }
+    }
+
+    @Test
+    fun composerTopHierarchyCoversFoldedExpandedTraysAndOverflowFade() {
+        runComposerTopScenario(
+            prefix = "top-en",
+            styles = AppStyle.entries,
+            appearances = listOf(false, true),
+            captureExpandedTray = true,
+            includeHeldPushes = true,
+        )
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "zh-rCN-w400dp-h760dp-xhdpi")
+    fun composerTopHierarchyChineseMatchesPhoneScenario() {
+        runComposerTopScenario(
+            prefix = "top-zh",
+            styles = AppStyle.entries,
+            appearances = listOf(false, true),
+            captureExpandedTray = false,
+            includeHeldPushes = true,
+        )
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "ja-w400dp-h760dp-xhdpi")
+    fun composerTopHierarchyJapaneseStaysCompactAndReadable() {
+        runComposerTopScenario(
+            prefix = "top-ja",
+            styles = AppStyle.entries,
+            appearances = listOf(true),
+            captureExpandedTray = false,
+            includeHeldPushes = false,
+        )
+    }
+
+    private fun runComposerTopScenario(
+        prefix: String,
+        styles: List<AppStyle>,
+        appearances: List<Boolean>,
+        captureExpandedTray: Boolean,
+        includeHeldPushes: Boolean,
+    ) {
+        val idlePersonaSession = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"computer-a","session_id":"main","title":"Persona","assistant":true,"agent":"claude",
+                "launcher":"agy","permission_mode":"bypassPermissions","effort":"medium","status":"idle","state":"idle"}""",
+        )
+        val scenarioTodos = listOf(
+            Todo("t-run-1", running.title, origin = "main", createdAt = nowIso, updatedAt = nowIso,
+                agents = listOf(TodoAgent(running.machineId, running.sessionId, cwd = running.cwd))),
+            Todo("t-done-1", "Summarize notes", origin = "main", createdAt = nowIso, updatedAt = nowIso, doneAt = nowIso),
+        )
+        val heldRow = PushIntercept(
+            at = nowIso,
+            level = "P1",
+            reason = "ln_p1_held",
+            title = "Build finished on workstation",
+        )
+        val scenarioApi = object : TasksApi by api {
+            override suspend fun todos() = scenarioTodos
+            override suspend fun lnMode() = LnModeResponse(includeHeldPushes)
+            override suspend fun pushIntercepts() = PushInterceptsResponse(if (includeHeldPushes) listOf(heldRow) else emptyList())
+        }
+        val scenarioSessions = object : SessionsRepository {
+            override val sessions = MutableStateFlow(listOf(idlePersonaSession, running))
+            override val machines = MutableStateFlow(listOf(Machine("computer-a", "Computer A", online = true)))
+            override suspend fun refresh() = Unit
+        }
+        val tasks = TasksStore(scenarioApi, connection, scope).also {
+            it.reloadTodos()
+        }
+        var style by mutableStateOf(styles.first())
+        var dark by mutableStateOf(appearances.first())
+        var focused by mutableStateOf(false)
+        val homeChrome = HomeChrome(
+            items = listOf(NavItem("assistant", "Assistant", PhIcons.ChatCircle), NavItem("agents", "Agents", PhIcons.Robot)),
+            selected = "assistant",
+            onSelect = {},
+            leading = {},
+        )
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            val configuration = Configuration(LocalConfiguration.current).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                    if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+            }
+            CompositionLocalProvider(
+                LocalConfiguration provides configuration,
+                LocalHomeChrome provides homeChrome,
+            ) {
+                PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
+                    Box(
+                        Modifier.width(400.dp).height(760.dp)
+                            .background(PersonaTheme.palette.background)
+                            .testTag("bottom-chrome-shot"),
+                    ) {
+                        key(style, dark, focused) {
+                            val composer = ChatComposerState().apply {
+                                this.focused = focused
+                                value = TextFieldValue("")
+                            }
+                            ChatScreen(
+                                main, chats, sender, interactions, scenarioSessions, {},
+                                chrome = ChatChromeBindings(
+                                    actions = actions,
+                                    connection = connection,
+                                    tasks = tasks,
+                                    assistantManagement = management,
+                                    onOpenSession = {},
+                                ),
+                                renderStyle = ChatRenderStyle.Assistant,
+                                embedded = true,
+                                showTopBar = false,
+                                composerState = composer,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        settle()
+        rule.waitUntil(10_000) { rule.onAllNodesWithTag("assistant-tray-bar").fetchSemanticsNodes().isNotEmpty() }
+
+        for (s in styles) for (isDark in appearances) {
+            val suffix = "${s.name.lowercase()}-${if (isDark) "dark" else "light"}"
+            // 1. Folded composer (config bar collapsed) with empty Needs you, active In progress, Finished (+ optional Held pushes).
+            style = s; dark = isDark; focused = false
+            settle()
+            val foldedBar = rule.onNodeWithTag("assistant-tray-bar").getUnclippedBoundsInRoot()
+            val foldedField = rule.onNode(hasSetTextAction()).getUnclippedBoundsInRoot()
+            rule.waitUntil(5_000) {
+                if (rule.onAllNodesWithText("Reviewing the latest commit and test results now.").fetchSemanticsNodes().isNotEmpty()) {
+                    true
+                } else {
+                    settle()
+                    false
+                }
+            }
+            val foldedReply = rule.onNodeWithText("Reviewing the latest commit and test results now.").getUnclippedBoundsInRoot()
+            assertTrue("$prefix folded $suffix: transcript above tray bar", foldedReply.bottom <= foldedBar.top)
+            assertTrue("$prefix folded $suffix: tray bar above input field", foldedBar.bottom <= foldedField.top)
+            saveShot("$prefix-folded-$suffix")
+
+            // 2. Expanded composer (focused: config metadata strip + quick toolbar shown).
+            focused = true
+            settle()
+            rule.onNode(hasSetTextAction()).performClick()
+            settle()
+            val openBar = rule.onNodeWithTag("assistant-tray-bar").getUnclippedBoundsInRoot()
+            val openField = rule.onNode(hasSetTextAction()).getUnclippedBoundsInRoot()
+            val root = rule.onNodeWithTag("bottom-chrome-shot").getUnclippedBoundsInRoot()
+            assertTrue("$prefix expanded $suffix: tray bar above input field", openBar.bottom <= openField.top)
+            val totalNoQueue = root.bottom - openBar.top
+            // Allow graceful 2-line FlowRow wrap on wider CJK fonts (e.g., Linux Noto Sans CJK for Japanese) while staying well below 335dp.
+            val maxNoQueue = if (s == AppStyle.Glass) 200.dp else 245.dp
+            assertTrue("$prefix expanded $suffix: chrome without queue ($totalNoQueue) <= $maxNoQueue", totalNoQueue <= maxNoQueue)
+            saveShot("$prefix-expanded-$suffix")
+
+            // 3. Expanded tray panel to verify active highlight contrast across all 3 styles.
+            if (captureExpandedTray && isDark) {
+                rule.onNodeWithTag("assistant-entry-running").performClick()
+                settle()
+                rule.onNodeWithTag("assistant-tray-running").assertIsDisplayed()
+                saveShot("$prefix-tray-open-$suffix")
+                rule.onNodeWithTag("assistant-entry-running").performClick()
+                settle()
+            }
+        }
+    }
+
+    @Test
+    fun hardwareKeyboardFloatingImeMovesExpandedComposerToolbarAboveInputAcrossStyles() {
+        val idlePersona = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"computer-a","session_id":"main","title":"Persona","assistant":true,"agent":"claude",
+                "launcher":"agy","permission_mode":"default","status":"idle","state":"idle"}""",
+        )
+        val noQueueSessions = object : SessionsRepository {
+            override val sessions = MutableStateFlow(listOf(idlePersona, running, blocked))
+            override val machines = MutableStateFlow(listOf(Machine("computer-a", "Computer A", online = true)))
+            override suspend fun refresh() = Unit
+        }
+        val tasks = TasksStore(api, connection, scope).also { it.reloadTodos() }
+        var style by mutableStateOf(AppStyle.Brief)
+        var hardKeyboardHidden by mutableStateOf(Configuration.HARDKEYBOARDHIDDEN_NO)
+        val composer = ChatComposerState().apply {
+            focused = true
+            value = TextFieldValue("hello")
+        }
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            val configuration = Configuration(LocalConfiguration.current).apply {
+                this.hardKeyboardHidden = hardKeyboardHidden
+                uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_YES
+            }
+            CompositionLocalProvider(LocalConfiguration provides configuration) {
+                PersonaTheme(darkTheme = true, reduceMotion = true, style = style) {
+                    Box(
+                        Modifier.width(400.dp).height(760.dp)
+                            .background(PersonaTheme.palette.background)
+                            .testTag("bottom-chrome-shot"),
+                    ) {
+                        key(style) {
+                            ChatScreen(
+                                main, chats, sender, interactions, noQueueSessions, {},
+                                chrome = ChatChromeBindings(
+                                    actions = actions,
+                                    connection = connection,
+                                    tasks = tasks,
+                                    assistantManagement = management,
+                                    onOpenSession = {},
+                                ),
+                                renderStyle = ChatRenderStyle.Assistant,
+                                embedded = true,
+                                showTopBar = false,
+                                composerState = composer,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        settle()
+        rule.waitUntil(10_000) { rule.onAllNodesWithTag("assistant-tray-bar").fetchSemanticsNodes().isNotEmpty() }
+
+        for (s in AppStyle.entries) {
+            style = s
+            hardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_NO
+            settle()
+            rule.onNode(hasSetTextAction()).performClick()
+            settle()
+
+            val root = rule.onNodeWithTag("bottom-chrome-shot").getUnclippedBoundsInRoot()
+            val trayBar = rule.onNodeWithTag("assistant-tray-bar").getUnclippedBoundsInRoot()
+            val field = rule.onNode(hasSetTextAction()).getUnclippedBoundsInRoot()
+            val add = rule.onNodeWithContentDescription("Add attachments and quick messages").getUnclippedBoundsInRoot()
+            val send = rule.onNodeWithContentDescription("Send").getUnclippedBoundsInRoot()
+
+            assertTrue("$s hardware-kb: tray bar above toolbar (${trayBar.bottom} <= ${add.top})", trayBar.bottom <= add.top + 0.5.dp)
+            assertTrue("$s hardware-kb: toolbar above input field (${add.bottom} <= ${field.top})", add.bottom <= field.top + 0.5.dp)
+            if (s == AppStyle.Glass) {
+                assertTrue("$s hardware-kb: Glass send button in toolbar above field (${send.bottom} <= ${field.top})",
+                    send.bottom <= field.top + 0.5.dp)
+            }
+            val fieldToBottom = root.bottom - field.bottom
+            assertTrue("$s hardware-kb: field bottom gap to nav bar top ($fieldToBottom) <= 16dp", fieldToBottom <= 16.dp)
+            rule.onNodeWithContentDescription("Add attachments and quick messages").assertIsDisplayed()
+            rule.onNodeWithContentDescription("Send").assertIsDisplayed()
+
+            // Disconnecting external keyboard restores the toolbar below the input field.
+            hardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_YES
+            settle()
+            val touchField = rule.onNode(hasSetTextAction()).getUnclippedBoundsInRoot()
+            val touchAdd = rule.onNodeWithContentDescription("Add attachments and quick messages").getUnclippedBoundsInRoot()
+            assertTrue("$s touch-kb: input field sits above bottom toolbar (${touchField.bottom} <= ${touchAdd.top})",
+                touchField.bottom <= touchAdd.top + 0.5.dp)
         }
     }
 }

@@ -17,7 +17,8 @@ import { Button, cx, Dialog } from "../../ui/atoms";
 import { ErrorDetailsText, ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
-import { SegmentView } from "./SegmentView";
+import { SegmentView, type RenderTraceInput } from "./SegmentView";
+import { LatestReplyId } from "./latest-message-time";
 import { CompactDivider } from "./Steps";
 import { t } from "../../i18n";
 import { ScrollFold } from "./fold-scroll";
@@ -28,6 +29,7 @@ import { OverlayBoundary } from "../LazyOverlay";
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
 const EmptyResponse = lazy(() => import("./EmptyResponse"));
+const SupervisionTrace = lazy(() => import("./SupervisionTrace"));
 
 export interface LineProps {
   line: ChatLine;
@@ -51,34 +53,42 @@ export interface LineProps {
   exhausted?: RecoveryExhaustedView | null;
   /** Inside an opened supervision trace, show complete injected inputs. */
   trace?: boolean;
+  renderTraceInput?: RenderTraceInput;
   /** A finished exchange before the last two may skip drawing off screen (SegmentView `offscreen`). */
   offscreen?: (section: HTMLElement) => () => void;
+  /** The latest finished reply, when this line contains it. */
+  latestReplyId?: string;
   /** The chat's last exchange while the chat is still at work (SegmentView `busy`). */
   busy?: boolean;
   retryEmpty?: (user: UserMessage, signal: AbortSignal) => Promise<boolean>;
   /** Only the live line: the dock owns its foreground elapsed clock (#12380). Kept out of ChatContext so a turn
    *  starting or ending does not invalidate finished exchanges (#12446). */
   dockTurnClock?: boolean;
+  /** Semantic stage label for a live foreground turn summary. */
+  liveLabel?: string;
 }
 
 export const ChatLineView = memo(function ChatLineView(props: LineProps) {
   // a box-less wrapper: the line's own element stays the chat's flex item; search finds the line by it (ChatSearch)
   return (
     <div className="contents" data-line={props.line.id}>
-      <LineBody {...props} />
+      <LatestReplyId.Provider value={props.latestReplyId}>
+        <LineBody {...props} />
+      </LatestReplyId.Provider>
     </div>
   );
 });
 
-function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, offscreen, busy, retryEmpty, dockTurnClock }: LineProps) {
+function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, offscreen, busy, retryEmpty, dockTurnClock, liveLabel }: LineProps) {
   switch (line.kind) {
     case "supervision":
-      return <SupervisionLine line={line} mid={mid} sid={sid} streaming={streaming} expandFold={expandFold} assistant={assistant} dockTurnClock={dockTurnClock} />;
+      return <SupervisionLine line={line} mid={mid} sid={sid} streaming={streaming} expandFold={expandFold} assistant={assistant} dockTurnClock={dockTurnClock} liveLabel={liveLabel} />;
     case "segment":
       return (
         <SegmentView
           seg={line.seg}
           trace={trace}
+          renderTraceInput={renderTraceInput}
           live={line.live}
           mid={mid}
           sid={sid}
@@ -91,6 +101,7 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
             <Suspense fallback={null}><EmptyResponse user={line.seg.user} onRetry={retryEmpty} /></Suspense>
           )}
           dockTurnClock={dockTurnClock}
+          liveLabel={line.live ? liveLabel : undefined}
         />
       );
     case "notice":
@@ -134,14 +145,12 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
         <span className="min-w-0 truncate">{t(line.source ? (line.live ? "chat-lines.background_running" : "chat-lines.background_done") : line.live ? "chat-lines.supervision_running" : "chat-lines.supervision_done")}</span>
         <Icon name="chevronRight" size={14} className="shrink-0" style={{ transform: open ? "rotate(90deg)" : undefined }} />
       </button>
-      {open && <div className="flex min-w-0 flex-col gap-3 border-l-2 border-tool-rail pl-3" data-supervision-trace>
-        {line.lines.map((child) => <LineBody key={child.id} {...props} line={child} dockTurnClock={("live" in child && child.live && props.dockTurnClock) || undefined} streaming={child === line.lines.at(-1) || (child.kind === "segment" && child.live) ? props.streaming : undefined} trace />)}
-      </div>}
+      {open && <Suspense fallback={null}><SupervisionTrace line={line} {...props} renderLine={LineBody} /></Suspense>}
     </section>
   );
 }
 
-/** A notice on a line of its own: a wake opening new work (a hairline divider), "Interrupted", a long local command's output. */
+/** A notice on a line of its own: a wake opening new work (a hairline divider), "Interrupted", or a long local command's output. */
 function LineNotice({ item, assistant }: { item: Item; assistant?: boolean }) {
   const [open, setOpen] = useState(false);
   if (item.model_refusal) return <Suspense fallback={null}><RefusalNotice item={item} plain={assistant} /></Suspense>;
@@ -152,6 +161,7 @@ function LineNotice({ item, assistant }: { item: Item; assistant?: boolean }) {
         role="separator"
         aria-label={w.text}
         title={clock(item.ts)}
+        data-wake-divider
         data-wake-notice
         className={cx("flex min-w-0 items-center gap-2.5 py-0.5 text-[11.5px]", w.failed ? "text-red" : "text-ink-3")}
       >
@@ -399,6 +409,11 @@ function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAn
           {fix?.back && (
             <Button size="sm" className="touch-hit" onClick={fix.back.run}>
               {fix.back.label}
+            </Button>
+          )}
+          {fix?.restore && (
+            <Button size="sm" icon="undo" className="touch-hit" testId="restore-last-good" onClick={fix.restore.run}>
+              {fix.restore.label}
             </Button>
           )}
           {onRetry && (

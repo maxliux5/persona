@@ -34,3 +34,21 @@ func (r *Registry) Settle(ctx context.Context, agent agentref.Ref) {
 		fn(ctx, agent)
 	}
 }
+
+type Store interface {
+	Load() (any string)
+	Save(any map[string]string)
+}
+
+type Events[T any] func(any T)
+type Payload map[string]string
+
+type LoopName struct{ loopName string }
+type ModuleName struct{ moduleName string }
+type ModuleID struct{ module string }
+
+func (n LoopName) Matches(name string) bool { return n.loopName == name }
+
+func (r *Registry) HookCount() int { return len(r.settled) }
+
+func (r *Registry) OnSettle() func(context.Context, agentref.Ref) { return r.Settle }

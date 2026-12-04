@@ -92,6 +92,7 @@ openInboxSources
 openIslandDiagnostics
 openIslandSettings
 openKnowledgeSelection
+openLabsSettings
 openLauncherDetails
 openLauncherEditor
 openLauncherPage
@@ -108,8 +109,10 @@ openMacTodo
 openMachineClipboard
 openMachineDetail
 openMachineFiles
+openMachineMonitor
 openMachinePage
 openMachines
+openMachinesFootnote
 openMailLabel
 openMailThread
 openManagerPage
@@ -227,8 +230,13 @@ showAssistantSwitcher
 showAttachCamera
 showAutoScroll
 showAvatarCrop
+showAvatarCropColor
 showAvatarCropName
+showAvatarCropPage
 showAvatarDelete
+showAvatarDropTarget
+showAvatarEdit
+showAvatarStatePicture
 showBlankLanding
 showBrowserLoginSample
 showButtonContrast
@@ -290,9 +298,11 @@ showFreezeProbe
 showFromSeq
 showFullOutput
 showGitReload
+showGroupAccess
 showHandOffNewAgent
 showHealthActivityExample
 showHealthHomeTrendsExample
+showHealthItemsEditor
 showHealthTrends
 showHerdrStart
 showHomeState
@@ -438,6 +448,7 @@ showSwiftUIJumps
 showSystemCallService
 showTaskBoard
 showTaskDetail
+showTellHealthResult
 showTerminalUpload
 showTerminalsUnlinked
 showTestNotification

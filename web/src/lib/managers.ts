@@ -7,12 +7,13 @@ import { t } from "../i18n";
 import { api, ApiError, enc, errorText } from "./api";
 import { ago } from "./format";
 import { BUILTIN_MANAGER, chooseManager, chosenManager, clearConfirmedDefault, notePickedName, noteShownIdentity, onManagerChoice, setRosterDefault, settleRosterDefault, shownManager } from "./manager-choice";
-import { onHubEvent } from "./store";
+import { onHubEvent, syncCountsRoster } from "./store";
 
 export interface Manager {
   id: string;
   name: string;
   online: boolean;
+  module_features?: string[];
   default?: boolean;
   /** The assistant the hub runs itself. */
   builtin?: boolean;
@@ -38,9 +39,19 @@ export interface Manager {
   needs_update?: boolean;
   /** On-disk personad binary was replaced while this manager was busy; it will restart automatically once idle (#14963). */
   pending_restart?: boolean;
+  /** This connected assistant publishes a canonical counts view. Absent on older assistants. */
+  counts_view?: boolean;
   /** Its open inbox items that need the user (the inbox page's badge). Absent: not known (offline, installing, an
    *  older hub), counted as none. The hub pushes `managers` when it changes. */
   inbox_needs_you?: number;
+  /** The hub and this connected assistant support their own extension information-access settings. */
+  extension_info_access_scoped?: boolean;
+  /** The connected assistant advertises the read-only Integrations settings projection. */
+  integrations_projection_v1?: boolean;
+  /** The connected assistant advertises the Core Task Kernel read contract (#19908). */
+  tasks_contracts_v1?: boolean;
+  /** The connected assistant advertises the Core Task Kernel write routes (#19908). */
+  tasks_write_routes_v1?: boolean;
 }
 
 export interface ManagerList {
@@ -256,6 +267,7 @@ export function resetRoster() {
  *  to the default when the one picked left the roster, is not installed, or is hidden from the switcher (#9055). */
 export function setRoster(next: ManagerList | null) {
   roster = next;
+  syncCountsRoster(next);
   if (next) {
     setRosterDefault(next.default);
     const chosen = chosenManager();
@@ -274,7 +286,13 @@ function noteCurrentAssistant() {
   if (picked && roster) notePickedName(roster.managers.find((m) => m.id === picked)?.name ?? null);
   if (!roster) return;
   const current = installedManagers(roster).find((m) => m.id === shownManager());
-  noteShownIdentity(current ? { id: current.id, name: current.name } : null);
+  noteShownIdentity(current ? {
+    id: current.id,
+    name: current.name,
+    isDefault: current.id === roster.default,
+    line: switcherLine(current),
+    tone: statusLine(current).tone,
+  } : null);
 }
 onManagerChoice(noteCurrentAssistant);
 
@@ -288,15 +306,20 @@ export function watchRoster() {
   void loadRoster();
 }
 
-function subscribeRoster(l: () => void) {
-  watchRoster();
+/** Observes roster updates without starting a read. */
+export function onRoster(l: () => void) {
   rosterListeners.add(l);
   return () => void rosterListeners.delete(l);
 }
 
+export function subscribeRoster(l: () => void) {
+  watchRoster();
+  return onRoster(l);
+}
+
 /** The roster, or null until (and unless) the hub has one. */
 export function useRoster(): ManagerList | null {
-  return useSyncExternalStore(subscribeRoster, () => roster, () => roster);
+  return useSyncExternalStore(subscribeRoster, currentRoster, currentRoster);
 }
 
 /** The managers that run (or ran): the ones still being installed have nothing to show yet. */
@@ -378,24 +401,26 @@ export function managerOf(list: ManagerList | null, id: string): Manager | null 
 
 const normHost = (s: string | undefined): string => s?.trim().toLowerCase() ?? "";
 
+type HostMachine = { id: string; hostname?: string; host?: string; machine_uid?: string };
+
+/** The kind of binding, so a caller looking up one host can prefer a UID match over a legacy name match. */
+export function managerHostMatch(manager: Manager, machine: HostMachine): "uid" | "host" | undefined {
+  const managerUid = normHost(manager.machine_uid);
+  const machineUid = normHost(machine.machine_uid);
+  if (managerUid && machineUid) return managerUid === machineUid ? "uid" : undefined;
+  const managerHost = normHost(manager.host);
+  const machineHost = normHost(machine.hostname) || normHost(machine.host) || normHost(machine.id);
+  return managerHost && managerHost === machineHost ? "host" : undefined;
+}
+
 /** Installed managers hosted on `machine`, in display order (default first). Matches by `machine_uid` when both carry
  *  one (never falling back to `host` when two distinct UIDs disagree), and falls back safely to case-insensitive host
  *  matching for older managers or hubs (#14964). */
 export function hostedManagersForMachine(
   roster: ManagerList | null,
-  machine: { id: string; hostname?: string; host?: string; machine_uid?: string },
+  machine: HostMachine,
 ): Manager[] {
-  if (!roster) return [];
-  const machineUid = normHost(machine.machine_uid);
-  const machineHost = normHost(machine.hostname) || normHost(machine.host);
-  const machineId = normHost(machine.id);
-  return managerOrder(roster).filter((m) => {
-    const managerUid = normHost(m.machine_uid);
-    if (managerUid && machineUid) return managerUid === machineUid;
-    const managerHost = normHost(m.host);
-    if (!managerHost) return false;
-    return machineHost ? managerHost === machineHost : managerHost === machineId;
-  });
+  return roster ? managerOrder(roster).filter((m) => managerHostMatch(m, machine)) : [];
 }
 
 const NON_COMPARABLE_VERSION = new Set(["", "dev", "unknown"]);

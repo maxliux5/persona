@@ -83,6 +83,7 @@ private const val LINKS_SHOWN = 4
 @Composable
 internal fun KnowledgeScreen(model: KnowledgeViewModel, navigator: Navigator) {
     val page by model.page.collectAsStateWithLifecycle()
+    val topicsCuration by model.topicsCuration.collectAsStateWithLifecycle()
     // The list is the current assistant's (a model per assistant): an entry opens as its.
     val owner = persona.core.designsystem.currentAssistant().id
     var tagMenu by remember { mutableStateOf(false) }
@@ -114,7 +115,14 @@ internal fun KnowledgeScreen(model: KnowledgeViewModel, navigator: Navigator) {
                 JEmptyState(stringResource(R.string.knowledge_ui_unpaired_title), stringResource(R.string.knowledge_ui_unpaired_text))
             }
             search -> searchResults(page, navigator, owner)
-            else -> listContent(page, ignored, { ignored = !ignored }, navigator, model::refresh, owner)
+            else -> {
+                if (page.filter.kind == KnowledgeKind.Topics) {
+                    topicsCurationCard(topicsCuration, model::setTopicsCuration) {
+                        navigator.navigate(KnowledgeMapRoute(owner))
+                    }
+                }
+                listContent(page, ignored, { ignored = !ignored }, navigator, model::refresh, owner)
+            }
         }
     }
     if (tagMenu) JActionSheet(listOf(JAction(stringResource(R.string.knowledge_ui_all), checked = page.filter.tag == null) { model.tag(null) }) +
@@ -323,6 +331,8 @@ internal fun KnowledgeDetailScreen(
     navigator: Navigator,
     openLinkInApp: (String) -> Unit,
     onNewAgent: ((KnowledgeAgentStart) -> Unit)? = null,
+    /** The hub's recording module is on ([knowledgeEntries] reads its flag); off, a recording's page only reads (#15214). */
+    recordingOn: Boolean = true,
 ) {
     val page by model.page.collectAsStateWithLifecycle()
     val sending by model.sending.collectAsStateWithLifecycle()
@@ -373,7 +383,9 @@ internal fun KnowledgeDetailScreen(
     }
     LaunchedEffect(tagging.saved) { if (tagging.saved > 0) editing = false }
     // While the hub writes a recording's minutes, the page reads it again every few seconds (as the web's, every 5 s).
-    val minutesPending = page.detail?.meta.string("minutes_state") == "pending"
+    // What this recording's page may do and say here, worked out once and handed down (#15214).
+    val access = remember(page.detail?.paused, recordingOn) { RecordingAccess.of(page.detail, recordingOn) }
+    val minutesPending = minutesPolled(page.detail, access)
     LaunchedEffect(minutesPending, lifecycle) {
         if (minutesPending) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) { delay(MinutesPollMillis); model.refresh() }
@@ -383,7 +395,7 @@ internal fun KnowledgeDetailScreen(
     val copyText = rememberCopy()
     val detail = page.detail
     val entry = detail?.entry()
-    val canHand = detail?.let { meetingHandoffEligible(it, meetingTargets) } == true
+    val canHand = access.writes && detail?.let { meetingHandoffEligible(it, meetingTargets) } == true
     val latestHandoff = newerMeetingHandoff(meetingWork.made, latestMeetingHandoff(detail?.meta, model.namespace))
     val handoffOpen = handoffSheet != null
     fun showHandoff(again: MeetingHandoff?) { model.showMeetingHandoff(again) }
@@ -440,7 +452,10 @@ internal fun KnowledgeDetailScreen(
                         }
                     }
                     agents(page.agents, navigator)
-                    if (detail.kind == KnowledgeKind.Topics.wire) topicPoints(detail, entry.name) { point, crumbs -> openPoint = point to crumbs }
+                    if (detail.kind == KnowledgeKind.Topics.wire) {
+                        topicMetaSection(detail.topicMeta)
+                        topicPoints(detail, entry.name) { point, crumbs -> openPoint = point to crumbs }
+                    }
                     val recording = entry.isRecording
                     val facts = if (recording) RecordingFacts.of(detail.meta) else null
                     facts?.let { recordingFacts(it) }
@@ -453,7 +468,8 @@ internal fun KnowledgeDetailScreen(
                         }
                     }
                     timeline(timeline(detail.log), allLog) { allLog = !allLog }
-                    val profileText = profile(detail.summary, entry.oneLine)
+                    // A topic's summary is its points as Markdown (for search and Persona): the page shows the points themselves.
+                    val profileText = if (detail.kind == KnowledgeKind.Topics.wire) "" else profile(detail.summary, entry.oneLine)
                     // A card like the other sections (and iOS): bare text sat at the card edge, left of every heading.
                     if (profileText.isNotBlank()) item("profile", contentType = "markdown") {
                         JSectionHeader(stringResource(if (recording) R.string.knowledge_ui_recording_summary else R.string.knowledge_ui_profile))
@@ -470,7 +486,7 @@ internal fun KnowledgeDetailScreen(
                     dirs(detail.meta.strings("dirs"))
                     // A recording's minutes (#2738), right above its transcript as on iOS; a time scrolls to its line.
                     val lines = transcript(detail.segments)
-                    facts?.let { recorded -> minutesView(detail, recorded)?.let { view ->
+                    facts?.let { recorded -> minutesView(detail, recorded, access)?.let { view ->
                         recordingMinutes(view, MinutesActions(
                             busy = minutesWork.busy || page.loading, message = minutesWork.message,
                             make = model::makeMinutes, add = model::addMinutesTodos,
@@ -520,8 +536,14 @@ internal fun KnowledgeDetailScreen(
     openPoint?.let { (point, crumbs) ->
         PointSheet(point, crumbs, detail?.links.orEmpty(), { source -> openPoint = null; navigator.open(source, model.owner) }, { openPoint = null })
     }
-    if (editing && entry != null) KnowledgeTagEditor(entry, tagging, onSave = model::saveTags, onDismiss = { editing = false })
-    if (handoffOpen && detail != null && meetingTargets.isNotEmpty()) {
+    if (editing && entry != null) {
+        if (detail?.kind == KnowledgeKind.Topics.wire) {
+            KnowledgeTopicEditor(entry, detail, tagging, onSave = model::saveTags, onDismiss = { editing = false })
+        } else {
+            KnowledgeTagEditor(entry, tagging, onSave = model::saveTags, onDismiss = { editing = false })
+        }
+    }
+    if (handoffOpen && access.writes && detail != null && meetingTargets.isNotEmpty()) {
         MeetingHandoffSheet(meetingTargets, machineRows, meetingHandoffTranscriptOffered(detail), handoffSheet?.again, meetingWork,
             onSend = model::handOff,
             onDismiss = model::dismissMeetingHandoff)

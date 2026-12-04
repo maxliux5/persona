@@ -11,8 +11,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -29,8 +31,9 @@ import (
 // MemoryReadBounds are the bounds of reading one memory_sources contribution for an assembly; the assistant gives
 // them (memory_extension_wire.go), so they are written once.
 type MemoryReadBounds struct {
-	// PageLimit is the limit each call asks for. ReadTimeout and TotalMost bound the complete read, never a prefix.
+	// PageLimit is the limit each call asks for. MaxPages (when > 0), ReadTimeout and TotalMost bound the complete read, never a prefix.
 	PageLimit   int
+	MaxPages    int
 	ReadTimeout time.Duration
 	TotalMost   int
 	// CallTimeout bounds one call; AnswerMost is the most bytes one answer may hold.
@@ -128,6 +131,9 @@ func readMemoryPages(ctx context.Context, proc memoryCaller, contribution string
 		if !page.HasMore || page.After == "" {
 			return pages, nil
 		}
+		if b.MaxPages > 0 && len(pages) >= b.MaxPages {
+			return nil, fmt.Errorf("incomplete memory read: over %d pages", b.MaxPages)
+		}
 		if sent[page.After] {
 			return nil, errors.New("incomplete memory read: repeated cursor")
 		}
@@ -140,8 +146,8 @@ func readMemoryPages(ctx context.Context, proc memoryCaller, contribution string
 func memoryPage(ctx context.Context, proc memoryCaller, params wire.MemoryEntriesParams, b MemoryReadBounds) (wire.MemoryEntriesResult, int, error) {
 	cctx, cancel := context.WithTimeout(ctx, b.CallTimeout)
 	defer cancel()
-	var raw json.RawMessage
-	if err := proc.Call(cctx, "memory.entries", params, &raw); err != nil {
+	raw, err := buswire.Call(cctx, proc, extwire.MemoryEntriesMethod, params)
+	if err != nil {
 		var re *rpc.Error
 		switch {
 		case ctx.Err() != nil:
@@ -163,10 +169,12 @@ type memoryPageShape struct {
 	Tagged  *bool              `json:"tagged"`
 	HasMore *bool              `json:"has_more"`
 	After   *string            `json:"after"`
+	// StandingBytes is the budget the program wants for its standing entries; the assistant caps it.
+	StandingBytes *int64 `json:"standing_bytes"`
 }
 
 // memoryPageOf is raw as a page: refused whole when it is over most bytes or its own fields (entries as an array of at
-// most 500, tagged, has_more, after of at most 512 characters) do not hold to the schema. An entry that is not an
+// most 500, tagged, has_more, after of at most 512 characters, standing_bytes of at least 0) do not hold to the schema. An entry that is not an
 // entry object is dropped alone; memoryExtensionBatchOf (the assistant's) checks the rest of each entry's rules.
 func memoryPageOf(raw json.RawMessage, most int) (wire.MemoryEntriesResult, error) {
 	if len(raw) > most {
@@ -185,10 +193,16 @@ func memoryPageOf(raw json.RawMessage, most int) (wire.MemoryEntriesResult, erro
 		return wire.MemoryEntriesResult{}, fmt.Errorf("a page of %d entries, over %d", len(*shape.Entries), memoryPageEntriesMost)
 	case shape.After != nil && utf8.RuneCountInString(*shape.After) > memoryAfterMost:
 		return wire.MemoryEntriesResult{}, fmt.Errorf("a cursor over %d characters", memoryAfterMost)
+	case shape.StandingBytes != nil && *shape.StandingBytes < 0:
+		return wire.MemoryEntriesResult{}, errors.New("a negative standing_bytes")
 	}
 	page := wire.MemoryEntriesResult{Tagged: *shape.Tagged, HasMore: *shape.HasMore, Entries: make([]wire.MemoryEntry, 0, len(*shape.Entries))}
 	if shape.After != nil {
 		page.After = *shape.After
+	}
+	if shape.StandingBytes != nil {
+		// Past any budget the assistant allows: kept at its cap there (memoryExtensionStandingMost), never wrapped.
+		page.StandingBytes = int(min(*shape.StandingBytes, 1<<30))
 	}
 	for _, e := range *shape.Entries {
 		var w wire.MemoryEntry

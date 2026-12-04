@@ -59,6 +59,23 @@ func reversibleResultText(r proto.ToolResult) string {
 	return strings.Join(out, "\n")
 }
 
+func requireUnavailableBriefingAction(t *testing.T, s *Service, action, value string) {
+	t.Helper()
+	const key = "assistant.briefing_waits"
+	f := s.hub.(*fakeHub)
+	f.answerAppBlocking(AppSettings, AppTool, func(json.RawMessage) (any, error) {
+		return proto.TextResult("unexpected settings call to the hub", true), nil
+	})
+	before := len(f.appParams(AppSettings, AppTool))
+	r := callReversibleSettingAction(t.Context(), s, action, key, value, "conv1")
+	if got := len(f.appParams(AppSettings, AppTool)); got != before {
+		t.Fatalf("manager sent its unavailable setting to the hub: %d additional calls", got-before)
+	}
+	if !r.IsError || !strings.Contains(reversibleResultText(r), key) {
+		t.Fatalf("unavailable briefing setting %s = %+v", action, r)
+	}
+}
+
 func requireAutomaticReversibleSet(t *testing.T, s *Service, key, value string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -224,8 +241,11 @@ func TestReversibleSettingCandidatesRequireApprovalByDefault(t *testing.T) {
 			if tc.key == "assistant.briefing_waits" {
 				needsBriefingModule(t)
 			}
-			s, _ := newReversibleSettingService(t, false)
+			s, st := newReversibleSettingService(t, false)
+			requireReversibleApproval(t, s, tc.key, tc.value, false)
+			requireReversibleRaw(t, st, tc, `null`)
 			q := requireReversibleApproval(t, s, tc.key, tc.value, true)
+			requireReversibleRaw(t, st, tc, tc.value)
 			if !strings.Contains(q.Summary, "16") && tc.key == "assistant.briefing_waits" {
 				t.Fatalf("briefing proposal does not show the new value: %q", q.Summary)
 			}
@@ -305,6 +325,9 @@ func TestReversibleSettingsAutoApproveRestoreAndAudit(t *testing.T) {
 			if rec.Status != "resolved" || rec.ResolvedAt == nil || rec.Resolution == nil || rec.Resolution.Allow == nil || !*rec.Resolution.Allow ||
 				rec.Resolution.AnsweredBy != proto.AnsweredByAssistant {
 				t.Fatalf("resolved assistant decision: %+v", rec)
+			}
+			if got := st.endedAs(rec.Interaction.ID); got != db.EndedByAssistant {
+				t.Fatalf("reversible-setting history ended_by = %q, want %q", got, db.EndedByAssistant)
 			}
 			var audit struct {
 				Actor       string          `json:"actor"`
@@ -597,7 +620,7 @@ func TestReversibleSettingAllowlistIsExactAndNotAgentWritable(t *testing.T) {
 			t.Errorf("reversibleSettingAutoApproved(%q) = %v, want %v", o.Key, got, want)
 		}
 	}
-	for _, key := range []string{autoApproveReversibleSettingsKey, "direction.d1.prompt", "mail.accounts", "inbox.rules", "notifications.low_distraction", "extension.x"} {
+	for _, key := range []string{autoApproveReversibleSettingsKey, "direction.d1.prompt", "mail.accounts", "inbox.rules", "notifications.low_distraction", "extension.x", "extension.sample-ext.enabled"} {
 		if reversibleSettingAutoApproved(key) {
 			t.Errorf("forwarded or dynamic key %q is auto-approved", key)
 		}
@@ -654,11 +677,13 @@ func TestSensitiveSettingsStillRequireApprovalWhenSwitchOn(t *testing.T) {
 		{key: "assistant.review_sample_percent", value: `99`},
 		{key: "assistant.leaders", value: `[]`},
 		{key: "assistant.background_supervisor_keeps_context", value: `true`},
+		{key: "assistant.main_handoff_skips_background", value: `true`},
 		{key: "assistant.interject_background", value: `true`},
 		{key: "assistant.claude_interactive", value: `true`},
 		{key: "assistant.load_all_tools", value: `true`},
 		{key: "assistant.agent_tasks", value: `true`},
 		{key: "assistant.task_lessons", value: `true`},
+		{key: "assistant.memory_dreaming", value: `true`},
 		{key: "assistant.close_ended_terminals", value: `true`},
 		{key: "assistant.inbox_signals", value: `true`},
 		{key: "assistant.auto_supervision_messages", value: `false`},

@@ -3,7 +3,10 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,37 +19,37 @@ import (
 var shortSuperviseTimings = superviseTimings{gather: 20 * time.Millisecond, every: 150 * time.Millisecond, urgent: 60 * time.Millisecond}
 
 // shortSupervise makes s's supervision messages come at once and often, for a test. The timings are s's own, not the
-// package's: a digest timer still running after the test ends reads only them, never another test's. The timer is
-// stopped when the test ends.
+// package's: a digest timer still running after the test ends reads only them, never another test's. Pending and
+// in-flight digest timers are stopped and drained when the test ends.
 func shortSupervise(t testing.TB, s *Service) {
 	t.Helper()
-	s.superviseTimes = shortSuperviseTimings
-	t.Cleanup(func() {
-		b := &s.supervise
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.timer != nil {
-			b.timer.Stop()
-			b.timer, b.timerAt = nil, time.Time{}
-		}
-	})
+	superviseTimed(t, s, shortSuperviseTimings)
+}
+
+// heldSuperviseTimings are shortSuperviseTimings with an hour's gather: no digest goes out during the test.
+func heldSuperviseTimings() superviseTimings {
+	times := shortSuperviseTimings
+	times.gather = time.Hour
+	return times
+}
+
+// superviseTimed is shortSupervise with times as s's timings. Call it before anything of s can set a digest timer:
+// the timer reads the timings with no lock of their own.
+func superviseTimed(t testing.TB, s *Service, times superviseTimings) {
+	t.Helper()
+	s.superviseTimes = times
+	trackTestTimers(t, s)
+	t.Cleanup(s.stopSuperviseTimers)
 }
 
 // stopSupervisionTimers lets a test drive watch and delivery explicitly. Once
-// the run context is done, neither scheduling path can arm another digest.
+// stopped, neither scheduling path can arm another digest and any in-flight
+// timer callback finishes before this returns.
 func stopSupervisionTimers(s *Service) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	s.running.Store(&ctx)
-	b := &s.supervise
-	b.digestMu.Lock()
-	defer b.digestMu.Unlock()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.timer != nil {
-		b.timer.Stop()
-	}
-	b.timer, b.timerAt = nil, time.Time{}
+	s.stopSuperviseTimers()
 }
 
 // The first signal waits superviseGather; after a message, a signal waits superviseEvery (an urgent one
@@ -157,6 +160,106 @@ func TestWatchSignals(t *testing.T) {
 	}
 }
 
+func TestWatchSignalsSettledAgents(t *testing.T) {
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	todo := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main"}}
+	old := now.Add(-silentAfter(todo.Supervision.ExpectMinutes) - time.Minute)
+	recent := now.Add(-time.Minute)
+	agents := []proto.Session{
+		{MachineID: "box", SessionID: "done", State: proto.StateIdle, Status: proto.StatusDone,
+			StateSince: old, UpdatedAt: old, Work: &proto.WorkState{Phase: proto.WorkDone, TurnAt: old}},
+		{MachineID: "box", SessionID: "idle", State: proto.StateIdle, Status: proto.StatusIdle,
+			StateSince: old, UpdatedAt: old},
+		{MachineID: "box", SessionID: "newer", State: proto.StateWorking, Status: proto.StatusWorking,
+			StateSince: recent, UpdatedAt: recent},
+	}
+	for _, c := range agents {
+		todo.Agents = append(todo.Agents, TodoAgent{MachineID: c.MachineID, SessionID: c.SessionID, LinkedAt: c.StateSince})
+	}
+
+	if got := watchSignals(todo, agents, now); len(got) != 0 {
+		t.Errorf("while the newer agent works, want no signals, got %+v", got)
+	}
+	for _, tc := range []struct {
+		name string
+		work proto.WorkState
+	}{
+		{"blocked", proto.WorkState{Phase: proto.WorkBlocked, TurnAt: old}},
+		{"missed wake", proto.WorkState{Phase: proto.WorkDone, TurnAt: old, WakeAt: old}},
+		{"work interaction", proto.WorkState{Phase: proto.WorkDone, TurnAt: old, InteractionID: "question"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions := slices.Clone(agents)
+			sessions[0].Work = &tc.work
+			if got := watchSignals(todo, sessions, now); len(got) != 1 || got[0].Kind != sigStalled || got[0].Session != sessions[0].SessionID {
+				t.Fatalf("want one stalled signal for %s, got %+v", sessions[0].SessionID, got)
+			}
+		})
+	}
+
+	agents[2].State, agents[2].Status, agents[2].UpdatedAt = proto.StateUnread, proto.StatusDone, old
+	if got := watchSignals(todo, agents, now); len(got) != 0 {
+		t.Errorf("before the all-stopped interval, want no signals, got %+v", got)
+	}
+	if got := watchSignals(todo, agents, recent.Add(superviseAllStoppedAfter)); len(got) != 1 || got[0].Kind != sigAllStopped {
+		t.Errorf("after the all-stopped interval, want one group signal, got %+v", got)
+	}
+}
+
+func TestWatchSignalsIgnoresAliveBackgroundWork(t *testing.T) {
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-2 * time.Hour)
+	fresh := now.Add(-2 * time.Minute)
+	future := now.Add(10 * time.Minute)
+	todo := Todo{ID: "t", Supervision: &Supervision{Supervisor: "main"}}
+	base := proto.Session{
+		MachineID: "box", SessionID: "s1", Status: proto.StatusDone, State: proto.StateWorking,
+		BackgroundWorking: true, UpdatedAt: old,
+	}
+	for _, tc := range []struct {
+		name      string
+		edit      func(*proto.Session)
+		wantStall bool
+	}{
+		{"running workflow", func(c *proto.Session) {
+			c.Workflows = []proto.Workflow{{RunID: "wf_1", TaskID: "w1", Status: proto.WorkflowRunning, Running: true, Phase: "Verify", AgentsDone: 4, StartedAt: old, UpdatedAt: fresh}}
+		}, false},
+		{"running subagent", func(c *proto.Session) {
+			c.Subagents = []proto.Subagent{{ID: "sub1", Running: true, StartedAt: old, UpdatedAt: fresh}}
+		}, false},
+		{"active background shell", func(c *proto.Session) {
+			c.Status = proto.StatusWorking
+			c.Background = []proto.BackgroundTask{{ID: "sh1", Kind: "shell", StartedAt: old}}
+		}, false},
+		{"unexpired monitor", func(c *proto.Session) {
+			c.Background = []proto.BackgroundTask{{ID: "m1", Kind: "monitor", StartedAt: old, ExpiresAt: &future}}
+		}, false},
+		{"stalled workflow", func(c *proto.Session) {
+			c.Status = proto.StatusWorking
+			c.Workflows = []proto.Workflow{{RunID: "wf_dead", TaskID: "w2", Status: proto.WorkflowStalled, Running: false, StartedAt: old, UpdatedAt: old}}
+		}, true},
+		{"waiting background shell", func(c *proto.Session) {
+			c.Status = proto.StatusWorking
+			c.BackgroundWaiting = true
+			c.Background = []proto.BackgroundTask{{ID: "sh2", Kind: "shell", StartedAt: old}}
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			tc.edit(&c)
+			sigs := watchSignals(todo, []proto.Session{c}, now)
+			gotStall := slices.ContainsFunc(sigs, func(g superviseSignal) bool { return g.Kind == sigStalled })
+			if gotStall != tc.wantStall {
+				t.Fatalf("watchSignals = %+v, stalled=%v want %v", sigs, gotStall, tc.wantStall)
+			}
+			label, _ := taskHealth(todo, []proto.Session{c}, now)
+			if !tc.wantStall && strings.HasPrefix(label, "卡住") {
+				t.Fatalf("taskHealth flagged alive background work as stuck: %q", label)
+			}
+		})
+	}
+}
+
 // newSupervisedService is newQuietService with a task handed out from the main conversation, its agent s1 on box
 // at work, and the criteria given.
 func newSupervisedService(t *testing.T) (*Service, *fakeHub, Todo) {
@@ -167,7 +270,24 @@ func newSupervisedService(t *testing.T) (*Service, *fakeHub, Todo) {
 // newSupervisedServiceOn is newSupervisedService with st as its database (nil: none).
 func newSupervisedServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 	t.Helper()
-	s, f := newQuietServiceOn(t, st)
+	return newSupervisedServiceWithOpts(t, st, Options{})
+}
+
+// newSupervisedServiceWithOpts is newSupervisedServiceOn with caller-supplied Options (such as Logf) installed before
+// New starts any background work.
+func newSupervisedServiceWithOpts(t *testing.T, st Store, opts Options) (*Service, *fakeHub, Todo) {
+	t.Helper()
+	f := newFakeHub()
+	f.sessions["box"] = nil
+	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	s, todo := newSupervisedServiceOnHub(t, f, st, opts)
+	return s, f, todo
+}
+
+// newSupervisedServiceOnHub is newSupervisedServiceWithOpts on a caller-constructed fakeHub f (for tests that wrap f in opts.Hub).
+func newSupervisedServiceOnHub(t *testing.T, f *fakeHub, st Store, opts Options) (*Service, Todo) {
+	t.Helper()
+	s := newQuietServiceOnHub(t, f, st, shortSuperviseTimings, opts)
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app", "readonly": true,
@@ -182,7 +302,33 @@ func newSupervisedServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 	if v := todo.Supervision; v == nil || len(v.DoneWhen) != 2 || v.ExpectMinutes != 30 || v.Supervisor != "conv1" {
 		t.Fatalf("supervision = %+v", todo.Supervision)
 	}
-	return s, f, todo
+	return s, todo
+}
+
+func TestSupervisionRejectsStaleLedgerOnSameRun(t *testing.T) {
+	ctx := t.Context()
+	database := taskRecoveryDatabase(t)
+	s, _, todo := newSupervisedServiceOn(t, database)
+	peer, _ := restartedOn(t, database)
+	if err := peer.ensureTodosLoaded(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		v.State = reviewPending
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	update := func(v *Supervision) bool {
+		v.ExpectMinutes++
+		return true
+	}
+	if _, _, err := peer.updateSupervision(ctx, todo.ID, update); !errors.Is(err, db.ErrTodoSupervisionChanged) {
+		t.Fatalf("stale ledger update = %v", err)
+	}
+	if got, _, err := peer.updateSupervision(ctx, todo.ID, update); err != nil || got.State != reviewPending || got.ExpectMinutes != todo.Supervision.ExpectMinutes+1 {
+		t.Fatalf("retry must keep the committed review round: %+v, %v", got, err)
+	}
 }
 
 func sentToAgent(f *fakeHub) []string {
@@ -217,7 +363,7 @@ func TestSupervisedTaskRound(t *testing.T) {
 	agentTurn(s, f, proto.StatusDone, "两种走法：A 先灰度，B 直接全量。你选一个？", 0)
 	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 })
 	n := f.notices()[0]
-	for _, want := range []string{"📋 督办", "Agent 停下了，但没做完（要用户决定：问用两种部署走法里的哪一种；用户还没收到", "task_review needs_user", "验收标准：PR 合并到 master；浅色 / 深色截图贴进 PR",
+	for _, want := range []string{"📋 督办", "Agent 停下了，但没做完（要用户决定：问用两种部署走法里的哪一种；用户还没收到", "task_review needs_user", "验收标准用 todo_get 取原文",
 		"A 先灰度，B 直接全量", "signal=idle"} {
 		if !strings.Contains(n, want) {
 			t.Errorf("message lacks %q:\n%s", want, n)
@@ -406,7 +552,7 @@ func TestDuplicateHints(t *testing.T) {
 		{MachineID: "mac", SessionID: "zzz", Cwd: "/code/app", Title: "无关的事", State: proto.StateWorking},
 		{MachineID: "mac", SessionID: "yyy", Cwd: "/code/app", Title: "侧边栏扩展页面", State: proto.StateIdle},
 	}
-	got := strings.Join(duplicateHints(task, todos, sessions), "\n")
+	got := strings.Join(duplicateHints(task, todos, sessions, nil), "\n")
 	for _, want := range []string{"任务「iPad 侧边栏」（t1）也提到 #2813", "任务「iOS 侧边栏显示扩展的页面」（t2）标题相近", "Agent「侧边栏扩展页面」"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("lacks %q:\n%s", want, got)
@@ -435,6 +581,65 @@ func TestTaskPlanSaysDuplicates(t *testing.T) {
 		t.Fatalf("result: %s", res)
 	}
 	waitFor(t, "the task", func() bool { return todoCount(s) == 1 })
+}
+
+func TestTaskPlanSuggestsIdleAgentAfterPreviousTodoClosed(t *testing.T) {
+	ctx := context.Background()
+	agent := proto.Session{MachineID: "box", SessionID: "idle-session-full-id", Cwd: "/code/app",
+		Status: proto.StatusIdle, State: proto.StateIdle}
+	s, f := leadTakeEnv(t, agent)
+	if _, err := runJSON(t, s, "lead0001", "agent_send", map[string]any{
+		"machine": "box", "session_id": agent.SessionID, "text": "Inspect yesterday's logs",
+		"task": map[string]any{"title": "Inspect logs"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	previous := onlyTodo(s)
+	if _, err := runJSON(t, s, "lead0001", "task_review", map[string]any{"todo_id": previous.ID, "verdict": "accepted"}); err != nil {
+		t.Fatal(err)
+	}
+	if todoNow(s, previous.ID).DoneAt == nil {
+		t.Fatal("prior to-do is still open")
+	}
+	f.setSessions("box", agent,
+		proto.Session{SessionID: "busy-session", Cwd: agent.Cwd, Status: proto.StatusWorking, State: proto.StateWorking},
+		proto.Session{SessionID: "assigned-session", Cwd: agent.Cwd, Status: proto.StatusIdle},
+		proto.Session{SessionID: "waiting-session", Cwd: agent.Cwd, Status: proto.StatusIdle, PendingInteractions: 1},
+		proto.Session{SessionID: "readonly-session", Cwd: agent.Cwd, Status: proto.StatusIdle, SourceKind: "external"},
+		proto.Session{SessionID: "other-checkout", Cwd: "/code/app-feature", Worktree: "/code/app-feature", Status: proto.StatusIdle},
+		proto.Session{SessionID: "same-worktree", Cwd: "/code/app/test", Worktree: "/code/app", Status: proto.StatusIdle})
+	onBoxTask(t, s, "assigned-session", "conv1", false)
+	f.setSessions("server",
+		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: "lead0001", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		proto.Session{SessionID: "other-machine", MachineID: "server", Cwd: agent.Cwd, Status: proto.StatusIdle})
+	// Direction leads can start writable plans directly. Main exercises the approval receipt.
+	for _, tc := range []struct {
+		caller   string
+		readonly bool
+		receipt  string
+	}{
+		{"conv1", false, "nothing has started"},
+		{"lead0001", true, "Queued 1 task"},
+	} {
+		res, err := s.toolTaskPlan(ctx, tc.caller, planArgs(tc.readonly))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{`agent_send`, `machine="box" session_id="idle-session-full-id"`, `machine="box" session_id="same-worktree"`} {
+			if !strings.Contains(res, want) {
+				t.Errorf("missing %q in receipt %q", want, res)
+			}
+		}
+		for _, id := range []string{"busy-session", "assigned-session", "waiting-session", "readonly-session", "other-checkout", "other-machine"} {
+			if strings.Contains(res, id) {
+				t.Errorf("unexpected %q in receipt %q", id, res)
+			}
+		}
+		if !strings.Contains(res, tc.receipt) {
+			t.Errorf("expected receipt %q, got %q", tc.receipt, res)
+		}
+	}
 }
 
 // When the main conversation changes, the new main conversation can review older supervised tasks (#4262).
@@ -511,12 +716,41 @@ func TestGoldenSupervise(t *testing.T) {
 		{ID: "todo_1", Title: "修登录崩溃", State: "已交付·待看", Health: "已交付·待看", DoneWhen: 2},
 		{ID: "todo_3", Title: "跑 UI 测试", State: "在做", Health: "卡住 35 分钟"},
 		{ID: "todo_4", Title: "迁移数据库", State: "在做", Health: "正常", DoneWhen: 1,
-			Reported: &prompts.SnapshotReport{Kind: "progress", Step: 3, Steps: 5, Text: "在跑迁移脚本", Minutes: 4}},
+			Reported: &prompts.SnapshotReport{Kind: "progress", Step: 3, Steps: 5, Text: "在跑迁移脚本", At: now.Add(-4 * time.Minute)}},
 		{ID: "todo_5", Title: "整理文档", State: "停着", Health: "正常", Reported: &prompts.SnapshotReport{Kind: "question", Text: "放 docs 还是 wiki？"}},
 		{ID: "todo_6", Title: "升级依赖", State: "被打断了", Health: "没人在做", Orphan: orphanError, Machine: "box", Session: "c3d4e5f6", Last: "API Error: 400 prompt is too long"},
 		{ID: "todo_7", Title: "清理旧分支", State: "停着", Orphan: orphanClosed},
 		{ID: "todo_8", Title: "跑回归", State: "停着", Orphan: orphanOffline},
 	}}))
+}
+
+func TestSnapshotReportTimeIsStable(t *testing.T) {
+	loc := time.FixedZone("test", 9*60*60)
+	at := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
+	row := func(now, reportedAt time.Time) string {
+		t.Helper()
+		task := prompts.SnapshotTask{ID: "todo_1", Title: "Publish notes", State: "done"}
+		reported(&task, &TaskProgress{Kind: "done", Text: "Notes published", At: reportedAt}, proto.Session{}, now.Location())
+		snapshot := prompts.RenderSnapshot(prompts.Snapshot{Now: now, Zone: "test", Tasks: []prompts.SnapshotTask{task}})
+		for line := range strings.SplitSeq(snapshot, "\n") {
+			if strings.Contains(line, "todo_1") {
+				return line
+			}
+		}
+		t.Fatal("snapshot has no task row")
+		return ""
+	}
+	first := row(at.Add(50*time.Second).In(loc), at)
+	next := row(at.Add(70*time.Second).In(loc), at)
+	if first != next {
+		t.Errorf("the same report changed across a minute:\n%s\n%s", first, next)
+	}
+	if !strings.Contains(first, "2026-11-05 19:00:00") {
+		t.Errorf("task row lacks the report's time in the owner's zone: %s", first)
+	}
+	if later := row(at.Add(2*time.Minute).In(loc), at.Add(time.Minute)); first == later {
+		t.Errorf("the next report must change the row even with identical words: %s", later)
+	}
 }
 
 func TestStalledTimeExcludesParkedIntervals(t *testing.T) {
@@ -553,4 +787,129 @@ func TestStalledTimeExcludesParkedIntervals(t *testing.T) {
 	if got := watchSignals(task, []proto.Session{c}, resumed.Add(17*time.Minute)); len(got) != 1 || got[0].Kind != sigStalled || got[0].Minutes != 22 {
 		t.Fatalf("want 22 active minutes, got %+v", got)
 	}
+}
+
+type blockingRelayStore struct {
+	*memStore
+	block   bool
+	mu      sync.Mutex
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	onDone  func()
+}
+
+func (b *blockingRelayStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == relayKey {
+		b.mu.Lock()
+		block := b.block
+		b.mu.Unlock()
+		if block {
+			b.once.Do(func() { close(b.started) })
+			<-b.release
+			if b.onDone != nil {
+				b.onDone()
+			}
+			return false, errors.New("injected relay read failure")
+		}
+	}
+	return b.memStore.Setting(ctx, key, out)
+}
+
+func TestStopSuperviseTimersDrainsInFlightRetryAndPreventsRearm(t *testing.T) {
+	t.Run("in_flight_retry_finishes_and_cannot_rearm", func(t *testing.T) {
+		var finished bool
+		st := &blockingRelayStore{
+			memStore: &memStore{},
+			started:  make(chan struct{}),
+			release:  make(chan struct{}),
+			onDone:   func() { finished = true },
+		}
+		s := newServiceOn(t, newFakeHub(), st)
+		s.superviseTimes = shortSuperviseTimings
+		s.relays.mu.Lock()
+		s.relays.loaded = false
+		s.relays.mu.Unlock()
+		st.mu.Lock()
+		st.block = true
+		st.mu.Unlock()
+
+		b := &s.supervise
+		b.mu.Lock()
+		b.init()
+		s.retryDigestLocked(time.Nanosecond)
+		b.mu.Unlock()
+
+		select {
+		case <-st.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("retry digest timer did not start")
+		}
+
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			s.stopSuperviseTimers()
+		}()
+		waitFor(t, "stopSuperviseTimers to mark stopped", func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.stopped
+		})
+		select {
+		case <-drained:
+			t.Fatal("stopSuperviseTimers returned while retry digest callback was still in flight")
+		default:
+		}
+
+		close(st.release)
+		select {
+		case <-drained:
+		case <-time.After(5 * time.Second):
+			t.Fatal("stopSuperviseTimers did not finish after callback was released")
+		}
+		if !finished {
+			t.Fatal("callback did not complete before stopSuperviseTimers returned")
+		}
+		b.mu.Lock()
+		timer := b.timer
+		b.mu.Unlock()
+		if timer != nil {
+			t.Fatal("in-flight retry callback re-armed supervise timer after stop")
+		}
+	})
+
+	t.Run("late_timer_callback_noops_after_stop", func(t *testing.T) {
+		called := false
+		st := &blockingRelayStore{
+			memStore: &memStore{},
+			block:    true,
+			started:  make(chan struct{}),
+			release:  make(chan struct{}),
+			onDone:   func() { called = true },
+		}
+		close(st.release)
+		s := newServiceOn(t, newFakeHub(), st)
+		s.relays.mu.Lock()
+		s.relays.loaded = false
+		s.relays.mu.Unlock()
+		s.stopSuperviseTimers()
+		s.runDigestTimer()
+		if called {
+			t.Fatal("late digest timer callback ran after stopSuperviseTimers")
+		}
+	})
+
+	t.Run("stop_quiet_timers_blocks_late_callback_and_rearm", func(t *testing.T) {
+		s, f := newQuietService(t)
+		s.stopQuietTimers()
+		s.quietNotify(context.Background(), Todo{ID: "t1", Title: "甲", Origin: "conv1", Quiet: true}, "box", "done", "", "修好了", nil)
+		s.runQuietNoticeTimer("t1")
+		s.quiet.mu.Lock()
+		nTimers := len(s.quiet.timers)
+		s.quiet.mu.Unlock()
+		if nTimers != 0 || len(f.notices()) != 0 {
+			t.Fatalf("stopped quiet book armed %d timer(s) and sent %d notice(s)", nTimers, len(f.notices()))
+		}
+	})
 }

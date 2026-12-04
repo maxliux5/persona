@@ -46,9 +46,16 @@ const (
 	kbChangedFloor = time.Minute
 	kbDebounce     = 5 * time.Second
 	kbItemsPoll    = 30 * time.Minute
-	kbCompressMax  = 8   // chats compressed per run
-	kbTagItemsMax  = 3   // item tagging calls per run (40 items each); what is left goes on next round
-	kbWaitingMost  = 200 // agents' turns kept until it opens
+	// kbScanEvery is the least time between two runs of the steps that look at every chat or project: the archive
+	// lane's compression, project rewrites and finished projects, and the topics lane (kbScans). Every message a
+	// connector delivers kicks a round, five seconds on, and one such run reads and decodes every chat's and project's
+	// meta.json (#21952: tens of thousands of files on a large archive, half the manager's CPU when it ran at every
+	// kick); what they look for changes over minutes. A run that stopped at its cap with work left does not wait.
+	kbScanEvery          = time.Minute
+	kbCompressMax        = 8   // chats compressed per run
+	kbRefreshProjectsMax = 3   // project rewrites per run
+	kbTagItemsMax        = 3   // item tagging calls per run (40 items each); what is left goes on next round
+	kbWaitingMost        = 200 // agents' turns kept until it opens
 	// kbRetryWaiting is how soon the loop tries to open again while agents' turns wait for it (the user's zone not
 	// read yet, the data directory still locked by the process before): not at the next round, two minutes on.
 	kbRetryWaiting = time.Second
@@ -92,7 +99,7 @@ type kbState struct {
 	postsDirty       atomic.Bool                 // posts came in since the post archive's index was written (kb_posts.go)
 	retries          kb.Retries                  // the steps' backoffs, kept across the engines built one after another
 
-	history   kbHistoryShared  // the history import's loop (kbhistory_service.go; the import is the knowledge-ui module's)
+	history   kbHistoryShared  // the history import's loop (kbhistory_service.go; the import is the knowledge-history module's)
 	selection kbSelectionState // what is brought in and kept (kb_selection.go)
 }
 
@@ -187,7 +194,7 @@ func (s *Service) kbOpenLocked(ctx context.Context, set assistantwire.KBSettings
 		if err != nil {
 			return nil, err
 		}
-		e := &kb.Engine{Store: st, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: s.recordingDaysNow, MinutesDaysFunc: s.minutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs),
+		e := &kb.Engine{Store: st, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: s.recordingTextDaysNow, AudioDaysFunc: s.recordingAudioDaysNow, MinutesDaysFunc: s.minutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs),
 			Selection: s.kbSelectionNow, TopicsOn: s.kbTopicsNow}
 		k.cur.Store(&kbOpened{eng: e, set: set})
 		return e, nil
@@ -225,7 +232,7 @@ func (s *Service) kbOpenLocked(ctx context.Context, set assistantwire.KBSettings
 	// The models are counted per lane run (kb_lanes.go: kbCounted, through the run's context).
 	// Retries: the steps' backoffs carry over to the engine after this one (the hub's settings changed; #4247).
 	e := &kb.Engine{Store: k.store, Retries: &k.retries, Model: kbCounted("inbox.triage", s.kbModel("inbox.triage")), ModelFor: func(id string) kb.Model { return kbCounted(id, s.kbModel(id)) },
-		Owner: s.owner(ctx), Logf: s.logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: s.kbIndexEntity, Unindex: s.kbUnindex, RecordingDaysFunc: s.recordingDaysNow, MinutesDaysFunc: s.minutesDaysNow, TranscriptionReady: s.transcriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: s.kbChanged, MineObserved: s.kbObserveOwner,
+		Owner: s.owner(ctx), Logf: s.logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: s.kbIndexEntity, Unindex: s.kbUnindex, RecordingDaysFunc: s.recordingTextDaysNow, AudioDaysFunc: s.recordingAudioDaysNow, MinutesDaysFunc: s.minutesDaysNow, TranscriptionReady: s.transcriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: s.kbChanged, MineObserved: s.kbObserveOwner,
 		Selection: s.kbSelectionNow, TopicsOn: s.kbTopicsNow,
 		// All-day recordings: the recap time from the evening routine's (recording_host.go); their names and the day's
 		// push are the recording module's (recordingHook below).
@@ -235,6 +242,9 @@ func (s *Service) kbOpenLocked(ctx context.Context, set assistantwire.KBSettings
 	// The recording module's: the minutes' push, the live log's and meeting.json's changes, the day recordings' names
 	// and the day's push (none without it).
 	s.recordingHook(e)
+	// The Lark user sync's messages the Lark gateway already archived are received but not written again
+	// (kb/align_gateway.go); every other source's pass through untouched.
+	e.Align = kb.NewGatewayAligner(e.Store)
 	e.ObserveChanges()
 	e.ExtraDirs = kbReadDirs(set.ExtraDirs)
 	if !k.passed {
@@ -252,6 +262,9 @@ func (s *Service) kbOpenLocked(ctx context.Context, set assistantwire.KBSettings
 		}
 		if n := e.RetagMail(); n > 0 {
 			s.logf("kb: %d mail chat(s) queued to be tagged again under the current rules", n)
+		}
+		if n := e.DedupeLarkSyncChats(); n > 0 {
+			s.logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
 		}
 	}
 	k.cur.Store(&kbOpened{eng: e, set: set})
@@ -482,8 +495,26 @@ func (s *Service) kbLoop(ctx context.Context) {
 // kbRounds is when the archive lane last did what it does less often than every run (only that lane touches it).
 type kbRounds struct {
 	items, prune, links time.Time
-	tagMore             bool // item tagging stopped at its cap with untagged items left
+	lark                time.Time // the Lark minutes and documents import (kb_lark.go)
+	tagMore             bool      // item tagging stopped at its cap with untagged items left
+	scan                kbScans   // compression, project rewrites and finished projects (kbScanEvery)
 }
+
+// kbScans is when a lane's steps that look at every chat or project last ran, and whether they stopped at a cap with
+// work left: they run again at the first round kbScanEvery after the last run, or at the next round when work was
+// left (an import's catch-up is not slowed down). The zero value runs at once.
+type kbScans struct {
+	last time.Time
+	more bool
+}
+
+// due reports whether the steps run in a round at now.
+func (r *kbScans) due(now time.Time) bool {
+	return r.last.IsZero() || r.more || now.Sub(r.last) >= kbScanEvery
+}
+
+// ran records a run that started at now, and whether it stopped at a cap with work left.
+func (r *kbScans) ran(now time.Time, more bool) { r.last, r.more = now, more }
 
 // kbPrepare is what a round checks before it starts lanes, quickly, on the loop's goroutine: nothing when the
 // knowledge base is read-only or the user's zone cannot be read (false: the lanes wait for the next round); else the
@@ -511,36 +542,51 @@ func (s *Service) kbArchiveLane(ctx context.Context, e *kb.Engine, r *kbRounds) 
 	}
 	s.kbRun(ctx, func() { s.kbRezone(e.Store, loc) })
 	s.kbRun(ctx, func() { s.kbConnectors(ctx, e) }) // mail, GitHub, the plugins'…, each when it is due
-	s.kbRun(ctx, func() {
-		for i, c := range e.DueForCompression(time.Now()) {
-			if i >= kbCompressMax || ctx.Err() != nil {
-				break
-			}
-			if err := e.Compress(ctx, c); err != nil {
-				if ai.IsPaused(err) || ai.IsNotConfigured(err) { // the chats stay due: compressed once the connection or a model is back (the lane says it has none)
+	// The steps that look at every chat or project: at most every kbScanEvery, sooner while one stopped at its cap.
+	if now := time.Now(); r.scan.due(now) {
+		more := false
+		s.kbRun(ctx, func() {
+			for i, c := range e.DueForCompression(time.Now()) {
+				if i >= kbCompressMax {
+					more = e.Model != nil // without a model Compress does nothing, and the same chats stay due
 					break
 				}
-				s.logf("kb: compress %s: %v", c.ID, err)
+				if ctx.Err() != nil {
+					break
+				}
+				if err := e.Compress(ctx, c); err != nil {
+					if ai.IsPaused(err) || ai.IsNotConfigured(err) { // the chats stay due: compressed once the connection or a model is back (the lane says it has none)
+						break
+					}
+					s.logf("kb: compress %s: %v", c.ID, err)
+				}
 			}
-		}
-	})
-	s.kbRun(ctx, func() { e.RefreshProjects(ctx, 3) })
-	// Projects whose chats have all ended at their source (pull requests merged or closed) and stayed quiet are finished,
-	// without a model (#9427, kb/chat_state.go); one with an unfinished to-do filed under it stays.
-	s.kbRun(ctx, func() {
-		if done := e.FinishProjects(time.Now(), s.kbProjectBusy(ctx, e)); len(done) > 0 {
-			s.logf("kb: finished %d project(s) whose chats have all ended: %s", len(done), strings.Join(done, ", "))
-		}
-	})
+		})
+		s.kbRun(ctx, func() {
+			if e.RefreshProjects(ctx, kbRefreshProjectsMax) >= kbRefreshProjectsMax {
+				more = true
+			}
+		})
+		// Projects whose chats have all ended at their source (pull requests merged or closed) and stayed quiet are
+		// finished, without a model (#9427, kb/chat_state.go); one with an unfinished to-do filed under it stays.
+		s.kbRun(ctx, func() {
+			if done := e.FinishProjects(time.Now(), s.kbProjectBusy(ctx, e)); len(done) > 0 {
+				s.logf("kb: finished %d project(s) whose chats have all ended: %s", len(done), strings.Join(done, ", "))
+			}
+		})
+		r.scan.ran(now, more)
+	}
 	// Recordings: those past recording_days go, or keep only their minutes until minutes_days (every run: a setting may
-	// just have shortened), complete ones get their summary (their minutes are the minutes lane's).
+	// just have shortened), complete ones get their summary (their minutes are the minutes lane's). The retention is
+	// the knowledge base's own and runs without the recording module too (kb.RetentionWithoutRecordingModule); the
+	// sweeps and the summaries are the module's and do nothing without it.
 	s.kbRun(ctx, func() {
 		if n := e.PruneRecordings(time.Now()); n > 0 {
 			s.logf("kb: pruned %d recording(s)", n)
 		}
 		s.meetingRoomsSweep(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
 		s.hubSweep(e)               // the audio sockets and jobs of transcripts cut (meeting_transcribe.go)
-		e.SummarizeRecordings(ctx, 3)
+		e.RecordingProvider().SummarizeRecordings(ctx, 3)
 	})
 	// Same work under two names, and the Moments (company feed) posts about each project: a few model calls every half hour.
 	if time.Since(r.links) >= kbItemsPoll {
@@ -561,6 +607,8 @@ func (s *Service) kbArchiveLane(ctx context.Context, e *kb.Engine, r *kbRounds) 
 	case r.tagMore: // untagged items left past the last run's cap
 		s.kbRun(ctx, func() { r.tagMore = s.kbTagItems(ctx, e, r.tagMore) })
 	}
+	// The owner's Lark minutes and document titles, through lark-cli (kb.lark_minutes, off by default).
+	s.kbRun(ctx, func() { s.kbLarkMinutes(ctx, e, r) })
 	daily := time.Since(r.prune) >= 24*time.Hour
 	if daily {
 		r.prune = time.Now()
@@ -631,16 +679,20 @@ func (s *Service) kbProjectBusy(ctx context.Context, e *kb.Engine) func(slug str
 	}
 	s.todos.mu.RUnlock()
 	open := map[string]bool{}
+	var projects *kb.ProjectLookup
+	if e != nil && len(filed) > 0 {
+		projects = e.ProjectLookup() // once per round, not once per to-do (#15539)
+	}
 	for _, slug := range filed {
 		open[slug] = true
-		if e == nil {
+		if projects == nil {
 			continue
 		}
-		if p := e.FindProject(slug); p != nil {
+		if p := projects.Find(slug); p != nil {
 			open[p.Slug] = true
 			continue
 		}
-		for p, ok := e.Store.Project(slug); ok && p.MergedInto != "" && !open[p.MergedInto]; p, ok = e.Store.Project(p.MergedInto) {
+		for p, ok := projects.Project(slug); ok && p.MergedInto != "" && !open[p.MergedInto]; p, ok = projects.Project(p.MergedInto) {
 			open[p.MergedInto] = true
 		}
 	}

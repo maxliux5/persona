@@ -44,7 +44,7 @@ func (s core) workbenchCommand(ctx context.Context, f assistantwire.FeishuFeatur
 	}
 	switch cmd {
 	case "/home", "/工作台", "/主页": // i18n-ignore: command aliases typed by the user; the catalogs describe them in /help
-		s.h.SummonWorkbench(ctx)
+		s.summonWorkbench(ctx)
 	case "/today", "/今日", "/今天": // i18n-ignore: command aliases typed by the user
 		reply(s.todayCard(ctx))
 	case "/inbox", "/收件箱": // i18n-ignore: command aliases typed by the user
@@ -83,7 +83,7 @@ func (s core) workbenchNav(ctx context.Context, a *botcard.CardAction) *botcard.
 		go func() {
 			cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			s.h.WorkbenchRefresh(cctx)
+			s.workbenchRefresh(cctx)
 		}()
 		return toast("success", wbT(l, "refreshed"))
 	case "ix":
@@ -91,10 +91,10 @@ func (s core) workbenchNav(ctx context.Context, a *botcard.CardAction) *botcard.
 		go func() {
 			cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			s.h.WorkbenchBringCard(cctx, id)
+			s.workbenchBringCard(cctx, id)
 		}()
 		return toast("info", wbT(l, "opening"))
-	case "today", "inbox", "tasks", "home", "list":
+	case "today", "inbox", "tasks", "decisions", "home", "list":
 	default:
 		return toast("info", i18n.T(l, "assistant-feishu_cards.card_expired"))
 	}
@@ -118,12 +118,17 @@ func (s core) workbenchNav(ctx context.Context, a *botcard.CardAction) *botcard.
 			for i, c := range cards {
 				post(c, fallbacks[i])
 			}
+		case "decisions":
+			cards, fallbacks := s.h.DecisionGroupsCards(cctx)
+			for i, c := range cards {
+				post(c, fallbacks[i])
+			}
 		case "today":
 			post(s.todayCard(cctx))
 		case "inbox":
 			post(s.inboxCard(cctx))
 		case "home":
-			s.h.SummonWorkbench(cctx)
+			s.summonWorkbench(cctx)
 		}
 	}()
 	return toast("info", wbT(l, "opening"))
@@ -134,13 +139,14 @@ func wbNavButton(label, style, to string) botcard.Button {
 }
 
 // homeCard is the workbench: where messages go (its subtitle), what waits for the owner (each a row that brings its card
-// down), the agents at work (each a row that switches the chat to it), the Inbox and the day, the week's tokens, and one
-// row of buttons with a "more" menu for every other card and companion bot. said is the card without its "updated at"
-// note, to tell a redraw that would change nothing (boardPut).
+// down), the agents at work (each a row that switches the chat to it), the Inbox and the day, the week's tokens, one
+// row of buttons with a callback-only "more" menu for the other workbench views, and open_url link buttons for any
+// non-inbox companion bots. said is the card without its "updated at" note, to tell a redraw that would change nothing
+// (boardPut).
 func (s core) homeCard(ctx context.Context, f assistantwire.FeishuFeatures) (card *botcard.Card, fallback, said string) {
 	l, web := s.botLang(ctx), s.h.WebBase(ctx)
 	loc := s.h.Location(ctx)
-	now := s.h.StandingNow()
+	now := s.t.board.clock()
 	c, busy := s.workbenchCount(ctx, now)
 	rows := s.h.WorkbenchBoard(ctx, l, web, now)
 	title := wbT(l, "home_title")
@@ -185,7 +191,7 @@ func (s core) homeCard(ctx context.Context, f assistantwire.FeishuFeatures) (car
 		if i == wbHomeRows {
 			break
 		}
-		primary, secondary := s.h.SessionNames(ctx, r.Session)
+		primary, secondary := s.h.SessionNamesAs(r.Session, s.h.UseHerdrTabName(ctx))
 		label := clip(oneLine(primary), 24)
 		card.Row(map[string]any{"a": "switch", "k": targetAgent, "m": r.Machine, "s": r.Session.SessionID, "t": label + " · " + r.MachineName},
 			agentRowMarkdown(l, label, secondary, r.MachineName, r.Session, 70))
@@ -209,7 +215,7 @@ func (s core) homeCard(ctx context.Context, f assistantwire.FeishuFeatures) (car
 	fb.WriteString(strings.Join(day, "\n"))
 
 	// One row: the Inbox (filled when something there needs the owner), the tasks, and a "more" menu with the rest.
-	companions := s.h.Companions(ctx)
+	companions := s.workbenchCompanions(ctx)
 	var bs []botcard.Button
 	inboxBot := slices.IndexFunc(companions, func(b assistantwire.WorkbenchCompanion) bool { return b.Inbox })
 	if inboxBot < 0 {
@@ -234,7 +240,7 @@ func (s core) homeCard(ctx context.Context, f assistantwire.FeishuFeatures) (car
 	nav := func(key, to string) botcard.MenuItem {
 		return botcard.MenuItem{Label: wbT(l, key), Value: map[string]any{"to": to}}
 	}
-	menu := []botcard.MenuItem{nav("btn_today", "today")}
+	menu := []botcard.MenuItem{nav("btn_today", "today"), nav("btn_decisions", "decisions")}
 	if f.Agents {
 		menu = append(menu, nav("btn_agents", "agents"), nav("btn_start", "start"))
 	}
@@ -242,12 +248,12 @@ func (s core) homeCard(ctx context.Context, f assistantwire.FeishuFeatures) (car
 		menu = append(menu, nav("btn_main", "main"), nav("btn_new", "new"))
 	}
 	menu = append(menu, nav("btn_refresh", "refresh"))
+	card.Buttons(append(bs, botcard.Overflow(map[string]any{"a": "nav"}, menu...))...)
 	for i, b := range companions {
 		if i != inboxBot {
-			menu = append(menu, botcard.MenuItem{Label: strings.TrimSpace(b.Name), URL: b.Link})
+			card.Link(strings.TrimSpace(b.Name), b.Link)
 		}
 	}
-	card.Buttons(append(bs, botcard.Overflow(map[string]any{"a": "nav"}, menu...))...)
 	said = card.JSON()
 	card.Note(wbT(l, "home_note_pinned", i18n.Args{"time": now.In(loc).Format("15:04")}))
 	return card, s.h.ClipFallback(strings.TrimSpace(fb.String())), said
@@ -297,7 +303,7 @@ func wbSource(l i18n.Lang, it assistantwire.WorkbenchItem) string {
 // todayCard is the day at a glance: the main conversation's "Today" (the one the app shows), plus what waits.
 func (s core) todayCard(ctx context.Context) (*botcard.Card, string) {
 	l, loc := s.botLang(ctx), s.h.Location(ctx)
-	now := s.h.StandingNow().In(loc)
+	now := s.t.board.clock().In(loc)
 	title := wbT(l, "today_title", i18n.Args{"date": now.Format(wbT(l, "date_layout")), "weekday": wbT(l, "weekday_"+now.Weekday().String())})
 	card := botcard.NewCard(title, botcard.Blue, title)
 	var body todayBody
@@ -418,7 +424,7 @@ func (s core) inboxCard(ctx context.Context) (*botcard.Card, string) {
 		if g := wbGist(it); g != "" {
 			line += "\n" + botcard.EscapeMarkdown(clip(g, 120))
 		}
-		line += "\n<font color='grey'>" + botcard.EscapeMarkdown(wbSource(l, it)) + " · " + wbClock(s.h.Location(ctx), it.UpdatedAt, s.h.StandingNow()) + "</font>"
+		line += "\n<font color='grey'>" + botcard.EscapeMarkdown(wbSource(l, it)) + " · " + wbClock(s.h.Location(ctx), it.UpdatedAt, s.t.board.clock()) + "</font>"
 		if i > 0 {
 			card.HR()
 		}

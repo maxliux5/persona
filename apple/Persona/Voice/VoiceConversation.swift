@@ -234,6 +234,12 @@ nonisolated enum VoiceSpeechGate {
 struct VoiceDeps {
     /// The group's client on its current route: asked again for every connection, so a reconnect follows a new route.
     var api: () -> APIClient?
+    /// Waits for the group's route selection before opening a voice connection (or returns nil when the group is no
+    /// longer paired). Throws if route selection times out or fails. When nil, falls back to `api()` (and awaits
+    /// `api.requestRoute` if present, bounded by `routeTimeout`).
+    var routedAPI: (@MainActor (_ timeout: Duration) async throws -> APIClient?)? = nil
+    /// How long a connection waits for hub route selection before giving up as unreachable (`.lost`).
+    var routeTimeout: Duration = VoiceConversation.routeTimeout
     var socket: (URLRequest, APIClient) -> any VoiceSocket
     var audio: () -> any VoiceAudio
     var mic: any MicPermission
@@ -256,15 +262,17 @@ struct VoiceDeps {
 
     /// A system call to Persona (#9290): the system's audio session (`audio`, which its manager activates and
     /// deactivates as the system does), and its manager told what happens (`events`).
-    static func systemCall(group: String, audio: any SystemCallAudio, events: @escaping @MainActor (VoiceCallEvent) -> Void) -> VoiceDeps {
-        var deps = live(group: group)
+    static func systemCall(group: String, model: AppModel = .shared, audio: any SystemCallAudio,
+                           events: @escaping @MainActor (VoiceCallEvent) -> Void) -> VoiceDeps {
+        var deps = live(group: group, model: model)
         deps.audio = { audio }
         deps.callEvents = events
         return deps
     }
 
-    static func live(group: String) -> VoiceDeps {
-        VoiceDeps(api: { AppModel.shared.api(group) },
+    static func live(group: String, model: AppModel = .shared) -> VoiceDeps {
+        VoiceDeps(api: { model.api(group) },
+                  routedAPI: { timeout in try await model.ensureRoute(for: group, timeout: timeout) },
                   socket: { request, api in HubVoiceSocket(request: request, session: api.session) },
                   audio: {
                       #if os(iOS) || os(visionOS)
@@ -274,9 +282,70 @@ struct VoiceDeps {
                       #endif
                   },
                   mic: SystemMicPermission(), microphone: .shared, idleTimer: SystemIdleTimer(), clock: SystemVoiceClock(),
-                  session: { AppModel.shared.latest($0) },
+                  session: { model.latest($0) },
                   voice: { VoiceTimbre.chosen(group: $0, extensionID: $1) },
                   speechGate: { VoiceSpeechGate.isOn(group: $0, extensionID: $1) })
+    }
+}
+
+private enum VoiceRouteResult {
+    case api(APIClient)
+    case noHub
+    case timedOut
+    case cancelled
+}
+
+/// Awaits hub route selection bounded by `clock.sleep(for: timeout)` so tests advance deterministically without
+/// wall-clock sleeps, and `end()` / `reopen()` or task cancellation stops the wait immediately.
+@MainActor private final class VoiceRouteRace {
+    private var continuation: CheckedContinuation<VoiceRouteResult, Never>?
+    private var workTask: Task<Void, Never>?
+    private var timeoutTask: Task<Void, Never>?
+    private var settled = false
+
+    func run(timeout: Duration, clock: any VoiceClock,
+             operation: @escaping @MainActor () async -> VoiceRouteResult) async -> VoiceRouteResult {
+        await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return .cancelled }
+            return await withCheckedContinuation { cont in
+                guard !self.settled, !Task.isCancelled else {
+                    self.settled = true
+                    cont.resume(returning: .cancelled)
+                    return
+                }
+                self.continuation = cont
+                self.workTask = Task { @MainActor [weak self] in
+                    let result = await operation()
+                    self?.finish(result)
+                }
+                self.timeoutTask = Task { @MainActor [weak self] in
+                    do {
+                        try await clock.sleep(for: timeout)
+                    } catch {
+                        return
+                    }
+                    self?.finish(.timedOut)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.finish(.cancelled)
+            }
+        }
+    }
+
+    func cancel() { finish(.cancelled) }
+
+    private func finish(_ result: VoiceRouteResult) {
+        guard !settled else { return }
+        settled = true
+        let cont = continuation
+        continuation = nil
+        workTask?.cancel()
+        workTask = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        cont?.resume(returning: result)
     }
 }
 
@@ -338,6 +407,7 @@ struct VoiceDeps {
     /// The voice is playing: changes only as it starts or stops, so a page can offer Stop Speaking without being drawn
     /// again on every phase (#3862 phase 4).
     private(set) var speaking = false
+    private(set) var mustTapToInterrupt = false
     /// The owner said something and the voice has not begun to answer it yet (the call screen's Thinking, #9887): from the
     /// owner's caption turning final until the voice plays or says anything, the owner speaks again, the connection
     /// changes, or `thinkingAtMost` passed (an answer that never comes). Changes only as it starts or stops.
@@ -353,6 +423,8 @@ struct VoiceDeps {
     static let retryDelays: [Duration] = [.seconds(1), .seconds(4), .seconds(10)]
     /// A connection that has not said `ready` by then is given up like a dropped one.
     static let readyTimeout: Duration = .seconds(15)
+    /// How long connecting waits for hub route selection before giving up as unreachable (`.lost`).
+    static let routeTimeout: Duration = .seconds(15)
     static let captionLimit = VoiceLine.historyLines
     static let runLimit = 20
     /// The user's caption stops counting as 「在说」 this long after it last changed.
@@ -372,6 +444,8 @@ struct VoiceDeps {
     @ObservationIgnored private(set) var generation = 0
     @ObservationIgnored private(set) var attempt = 0
     @ObservationIgnored private var ready = false
+    @ObservationIgnored private var streamingTTS: Bool?
+    @ObservationIgnored private var sentEchoCancellation: Bool?
     /// Some connection of this start said `ready`: the extension is there, so a 404 after that is passing.
     @ObservationIgnored private var everReady = false
     /// The connection that last reported each run: only that one knows it (see `canResend`).
@@ -390,6 +464,7 @@ struct VoiceDeps {
     /// Bumped by every start and end: an await that comes back after it does nothing.
     @ObservationIgnored private var epoch = 0
     @ObservationIgnored private var timers: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var routeRace: VoiceRouteRace?
     @ObservationIgnored private var applyingCallMute = false
     /// The phone's voice chat is paused by an interruption (a phone call, Siri, another app's audio), until its end says
     /// it may go on (#9887).
@@ -476,8 +551,20 @@ struct VoiceDeps {
             deps.idleTimer.isDisabled = true
         }
         lastActivity = deps.clock.now
+        var initialAPI: APIClient?
         if !resolved {
-            guard let api = deps.api() else { return end(.noHub) }
+            switch await resolveAPI(epoch: epoch) {
+            case .api(let api):
+                initialAPI = api
+            case .noHub:
+                return end(.noHub, epoch: epoch)
+            case .timedOut:
+                Self.log.notice("voice: route selection timed out")
+                return end(.lost, epoch: epoch)
+            case .cancelled:
+                return
+            }
+            guard isCurrent(epoch), let api = initialAPI else { return }
             let pick = await Self.resolveModel(api, extensionID)
             guard isCurrent(epoch) else { return }
             switch pick {
@@ -491,7 +578,7 @@ struct VoiceDeps {
         startLead()
         // A meeting call never ends after idle minutes: it runs for the whole meeting (decision 7).
         if meeting == nil { watchIdle(epoch) }
-        connect()
+        await connect(epoch: epoch, prefetched: initialAPI)
     }
 
     /// Continue: picks an ended call up again, with its captions and its open runs (`history`, `resume`).
@@ -508,6 +595,8 @@ struct VoiceDeps {
         droppedAt = nil
         cutAt = nil
         epoch += 1
+        routeRace?.cancel()
+        routeRace = nil
         for task in timers.values { task.cancel() }
         timers = [:]
         socket?.close()
@@ -523,6 +612,7 @@ struct VoiceDeps {
         }
         ready = false
         if connected { connected = false }
+        if mustTapToInterrupt { mustTapToInterrupt = false }
         playing = false
         hearing = false
         if talking { talking = false }
@@ -569,6 +659,7 @@ struct VoiceDeps {
     func say(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, ready, let socket else { return }
+        if notice?.code == .textNotSent { notice = nil }
         socket.send(text: VoiceMessage.text(text))
         lastActivity = deps.clock.now
     }
@@ -726,11 +817,149 @@ struct VoiceDeps {
         captions.filter { !$0.text.isEmpty }.suffix(VoiceLine.historyLines).map { VoiceLine(role: $0.role, text: $0.text) }
     }
 
-    private func connect() {
-        guard let api = deps.api() else { return end(.noHub) }
-        Self.log.notice("voice: connecting\(self.attempt == 0 ? "" : ", try \(self.attempt)", privacy: .public)")
+    private enum ImmediateAPI {
+        case api(APIClient)
+        case noHub
+        case mustWait
+    }
+
+    private func immediateAPI() -> ImmediateAPI {
+        if deps.routedAPI != nil { return .mustWait }
+        guard let api = deps.api() else { return .noHub }
+        if api.requestRoute != nil { return .mustWait }
+        return .api(api)
+    }
+
+    /// Resolves the group's hub route before opening a voice socket (or running `resolveModel`). Synchronous fake deps
+    /// without a route waiter return immediately without creating a timer task.
+    private func resolveAPI(epoch: Int, generation: Int? = nil) async -> VoiceRouteResult {
+        guard isCurrent(epoch), generation == nil || generation == self.generation else { return .cancelled }
+        switch immediateAPI() {
+        case .api(let api): return .api(api)
+        case .noHub: return .noHub
+        case .mustWait: break
+        }
+        let race = VoiceRouteRace()
+        routeRace?.cancel()
+        routeRace = race
+        defer { if routeRace === race { routeRace = nil } }
+        let timeout = deps.routeTimeout
+        let clock = deps.clock
+        let routed = deps.routedAPI
+        let getAPI = deps.api
+        let result = await race.run(timeout: timeout, clock: clock) {
+            if let routed {
+                do {
+                    guard let api = try await routed(timeout) else { return .noHub }
+                    return .api(api)
+                } catch is CancellationError {
+                    return Task.isCancelled ? .cancelled : .timedOut
+                } catch {
+                    return .timedOut
+                }
+            }
+            for _ in 0..<4 {
+                guard !Task.isCancelled else { return .cancelled }
+                guard var api = getAPI() else { return .noHub }
+                guard let wait = api.requestRoute else { return .api(api) }
+                do {
+                    if let selected = try await wait() { api.config = selected }
+                    return .api(api)
+                } catch is CancellationError {
+                    if Task.isCancelled { return .cancelled }
+                    continue
+                } catch {
+                    return .timedOut
+                }
+            }
+            return .timedOut
+        }
+        guard isCurrent(epoch), generation == nil || generation == self.generation else { return .cancelled }
+        return result
+    }
+
+    private func connect(epoch: Int, prefetched: APIClient? = nil) async {
+        guard isCurrent(epoch) else { return }
         generation += 1
-        let generation = generation
+        let generation = self.generation
+        if var api = prefetched {
+            if let wait = api.requestRoute {
+                let race = VoiceRouteRace()
+                routeRace?.cancel()
+                routeRace = race
+                let settled = await race.run(timeout: deps.routeTimeout, clock: deps.clock) {
+                    do {
+                        if let selected = try await wait() { api.config = selected }
+                        return .api(api)
+                    } catch is CancellationError {
+                        return .cancelled
+                    } catch {
+                        return .timedOut
+                    }
+                }
+                if routeRace === race { routeRace = nil }
+                guard isCurrent(epoch), generation == self.generation else { return }
+                switch settled {
+                case .api(let routed):
+                    openSocket(with: routed, generation: generation)
+                    return
+                case .noHub:
+                    return end(.noHub, epoch: epoch)
+                case .timedOut:
+                    Self.log.notice("voice: route selection timed out")
+                    return end(.lost, epoch: epoch)
+                case .cancelled:
+                    guard !Task.isCancelled else { return }
+                    // A foreground route attempt was superseded during `resolveModel`: join the replacement below.
+                    break
+                }
+            } else {
+                openSocket(with: api, generation: generation)
+                return
+            }
+        }
+        await connectAfterRoute(epoch: epoch, generation: generation)
+    }
+
+    /// Starts a connection from synchronous entry points (`reopen`, reconnect retry): opens immediately when no async
+    /// route wait is needed, or awaits route selection in a tracked task (`timers["connect"]`).
+    private func startConnect(epoch: Int) {
+        guard isCurrent(epoch) else { return }
+        generation += 1
+        let generation = self.generation
+        switch immediateAPI() {
+        case .api(let api):
+            openSocket(with: api, generation: generation)
+        case .noHub:
+            end(.noHub, epoch: epoch)
+        case .mustWait:
+            timers["connect"]?.cancel()
+            timers["connect"] = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.connectAfterRoute(epoch: epoch, generation: generation)
+            }
+        }
+    }
+
+    private func connectAfterRoute(epoch: Int, generation: Int) async {
+        switch await resolveAPI(epoch: epoch, generation: generation) {
+        case .api(let api):
+            guard isCurrent(epoch), generation == self.generation else { return }
+            openSocket(with: api, generation: generation)
+        case .noHub:
+            guard isCurrent(epoch), generation == self.generation else { return }
+            end(.noHub, epoch: epoch)
+        case .timedOut:
+            guard isCurrent(epoch), generation == self.generation else { return }
+            Self.log.notice("voice: route selection timed out")
+            end(.lost, epoch: epoch)
+        case .cancelled:
+            return
+        }
+    }
+
+    private func openSocket(with api: APIClient, generation: Int) {
+        Self.log.notice("voice: connecting\(self.attempt == 0 ? "" : ", try \(self.attempt)", privacy: .public)")
         ready = false
         // A new connection is a new conversation with the extension, which reports again what still holds: the last
         // one's link state, the card it was asking about and its notices are not this one's.
@@ -741,7 +970,9 @@ struct VoiceDeps {
         let socket = deps.socket(VoiceEndpoint.request(api, extensionID: extensionID), api)
         self.socket = socket
         socket.open { [weak self] event in self?.received(event, generation: generation) }
-        socket.send(text: VoiceMessage.start(startFrame))
+        let start = startFrame
+        sentEchoCancellation = start.echoCancellation
+        socket.send(text: VoiceMessage.start(start))
         after(Self.readyTimeout, "ready") { me in
             guard me.generation == generation, !me.ready, !me.phase.isEnded else { return }
             me.socket?.close()
@@ -757,16 +988,20 @@ struct VoiceDeps {
         readyAt = nil
         timers["ready"]?.cancel()
         timers["retry"]?.cancel()
+        timers["connect"]?.cancel()
+        routeRace?.cancel()
+        routeRace = nil
         socket?.close()
         socket = nil
         ready = false
         if connected { connected = false }
+        if mustTapToInterrupt { mustTapToInterrupt = false }
         uplink.hold()
         if talking { talking = false }
         dropSpeech()
         attempt = 0
         phase = .connecting
-        connect()
+        startConnect(epoch: epoch)
     }
 
     private func received(_ event: VoiceSocketEvent, generation: Int) {
@@ -791,6 +1026,7 @@ struct VoiceDeps {
         timers["ready"]?.cancel()
         ready = false
         if connected { connected = false }
+        if mustTapToInterrupt { mustTapToInterrupt = false }
         tools = []
         uplink.hold()
         // The span went with the socket; the extension ends it with the connection.
@@ -802,9 +1038,10 @@ struct VoiceDeps {
         guard attempt <= Self.retryDelays.count || meeting != nil else { return end(.lost) }
         phase = .reconnecting(attempt: attempt)
         let delay = attempt <= Self.retryDelays.count ? Self.retryDelays[attempt - 1] : VoiceMeeting.retryEvery
+        let epoch = self.epoch
         after(delay, "retry") { me in
-            guard me.generation == generation, !me.phase.isEnded else { return }
-            me.connect()
+            guard me.generation == generation, me.isCurrent(epoch) else { return }
+            me.startConnect(epoch: epoch)
         }
     }
 
@@ -928,6 +1165,8 @@ struct VoiceDeps {
         readyAt = now
         droppedAt = nil
         ready = true
+        streamingTTS = r.streamingTTS
+        updateEchoCancellation(audio?.cancelsEcho)
         if !connected { connected = true }
         everReady = true
         attempt = 0
@@ -1033,6 +1272,15 @@ struct VoiceDeps {
 
     // MARK: Audio and timers
 
+    private func updateEchoCancellation(_ on: Bool?) {
+        guard ready, let streamingTTS, let on else { return }
+        let needsTap = streamingTTS && !on
+        if mustTapToInterrupt != needsTap { mustTapToInterrupt = needsTap }
+        guard sentEchoCancellation != on else { return }
+        sentEchoCancellation = on
+        socket?.send(text: VoiceMessage.echoCancellation(on))
+    }
+
     private func audioEvent(_ event: VoiceAudioEvent, epoch: Int) {
         guard isCurrent(epoch) else { return }
         switch event {
@@ -1045,6 +1293,8 @@ struct VoiceDeps {
             refreshPhase()
         case .outputLevel(let level):
             if levelsShown { levels.set(output: level) }
+        case .echoCancellation(let on):
+            updateEchoCancellation(on)
         case .interrupted:
             if surface == .call {
                 // A system call holds instead: its manager hears it (#9290).

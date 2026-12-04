@@ -843,6 +843,12 @@ final class PersonaFrames: Sendable {
         self.images = images
         duration = total
     }
+
+    /// Frames made here (a picked picture's preview in the avatar sheet, #15449).
+    nonisolated init(images: [UIImage], duration: TimeInterval) {
+        self.images = images
+        self.duration = duration
+    }
 }
 
 /// GET /api/v1/looks's `current`, and PUT /api/v1/looks/current's answer.
@@ -929,7 +935,9 @@ nonisolated extension APIClient {
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            throw APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status))
+            throw APIError(status: status, message: APIError.message(in: data) ?? HTTPURLResponse.localizedString(forStatusCode: status),
+                           fields: APIError.fields(in: data),
+                           requestID: (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Request-Id"))
         }
         return data
     }

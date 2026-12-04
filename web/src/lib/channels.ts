@@ -5,12 +5,10 @@
 //
 // The pure parts (state words, sections, the source of a message, the bind steps) are plain functions for the tests.
 
-import { useEffect, useState, useSyncExternalStore } from "react";
 import { formatList, t } from "../i18n";
 import { api, enc } from "./api";
-import { itemHeaders } from "./manager-choice";
 import type { ConnectorPrompt } from "./connectors";
-import { useStore } from "./store";
+import type { ScopedAssistantClient } from "./scoped-assistant-api";
 
 // ── wire types (server/internal/channel) ─────────────────
 
@@ -71,6 +69,8 @@ export interface Channel {
   thread_mode?: ChannelThreadMode;
   /** Inactivity timeout in hours before a routed group/topic starts a new conversation (0 = default 30 days). */
   thread_idle_hours?: number;
+  /** Deterministic server-computed revision of committed writable channel routing state; omitted on older hubs. */
+  revision?: string;
   features?: ChannelFeature[];
   bind: "none" | "qr" | "code" | "fields" | "config";
   surfaces?: string[];
@@ -79,7 +79,7 @@ export interface Channel {
 }
 
 export interface ChannelTargetOverride {
-  mode: "topics" | "threads" | (string & {});
+  mode: "topics" | "groups_and_topics" | "threads" | (string & {});
 }
 
 /** GET /api/v1/channels/{id} (channel.Detail). */
@@ -97,14 +97,9 @@ export type ChannelPrompt = ConnectorPrompt;
 
 // ── the hub's interface ──────────────────────────────────
 
-/** `manager`: whose channels (another manager's, docs/assistant/managers.md "Clients"); none: the default's. */
-export async function listChannels(manager?: string): Promise<Channel[]> {
-  const r = await api<{ channels?: Channel[] }>("/channels", { headers: itemHeaders(manager) });
-  return r.channels ?? [];
-}
-
-export function channelDetail(id: string): Promise<ChannelDetail> {
-  return api<ChannelDetail>(`/channels/${enc(id)}`);
+export function channelDetail(id: string, client?: ScopedAssistantClient): Promise<ChannelDetail> {
+  const request = client?.request ?? api;
+  return request<ChannelDetail>(`/channels/${enc(id)}`);
 }
 
 export interface ChannelUpdateBody {
@@ -113,10 +108,13 @@ export interface ChannelUpdateBody {
   features?: Record<string, boolean>;
   thread_mode?: ChannelThreadMode;
   thread_idle_hours?: number;
+  /** Server-supplied revision for optimistic concurrency; omit when talking to older hubs without revision. */
+  expected_revision?: string;
 }
 
-export function updateChannel(id: string, body: ChannelUpdateBody): Promise<ChannelDetail> {
-  return api<ChannelDetail>(`/channels/${enc(id)}`, { method: "PUT", json: body });
+export function updateChannel(id: string, body: ChannelUpdateBody, client?: ScopedAssistantClient): Promise<ChannelDetail> {
+  const request = client?.request ?? api;
+  return request<ChannelDetail>(`/channels/${enc(id)}`, { method: "PUT", json: body });
 }
 
 /** Normalizes a channel's thread_mode, falling back to channel_default when absent or unknown. */
@@ -135,12 +133,14 @@ export function isValidThreadIdleHours(hours: number): boolean {
   return Number.isInteger(hours) && hours >= 0 && hours <= MAX_THREAD_IDLE_HOURS;
 }
 
-export function bindChannel(id: string, step: string, values: Record<string, string>): Promise<ChannelPrompt> {
-  return api<ChannelPrompt>(`/channels/${enc(id)}/bind`, { method: "POST", json: { step, values } });
+export function bindChannel(id: string, step: string, values: Record<string, string>, client?: ScopedAssistantClient): Promise<ChannelPrompt> {
+  const request = client?.request ?? api;
+  return request<ChannelPrompt>(`/channels/${enc(id)}/bind`, { method: "POST", json: { step, values } });
 }
 
-export function unbindChannel(id: string): Promise<ChannelDetail> {
-  return api<ChannelDetail>(`/channels/${enc(id)}/binding`, { method: "DELETE" });
+export function unbindChannel(id: string, client?: ScopedAssistantClient): Promise<ChannelDetail> {
+  const request = client?.request ?? api;
+  return request<ChannelDetail>(`/channels/${enc(id)}/binding`, { method: "DELETE" });
 }
 
 export interface ChannelTestResult {
@@ -149,8 +149,9 @@ export interface ChannelTestResult {
   note?: string;
 }
 
-export function testChannel(id: string): Promise<ChannelTestResult> {
-  return api<ChannelTestResult>(`/channels/${enc(id)}/test`, { method: "POST" });
+export function testChannel(id: string, client?: ScopedAssistantClient): Promise<ChannelTestResult> {
+  const request = client?.request ?? api;
+  return request<ChannelTestResult>(`/channels/${enc(id)}/test`, { method: "POST" });
 }
 
 // ── words ────────────────────────────────────────────────
@@ -255,10 +256,15 @@ export function isPolled(p?: ChannelPrompt | null): boolean {
   return !!p && !p.done && (p.kind === "qr" || p.kind === "pair_code" || p.kind === "device_code");
 }
 
-/** Where a channel's settings_url ("settings/connectors/feishu-bot") opens in the settings page: its tab and sub-page. */
-export function settingsTarget(url: string): { tab: string; sub: string | null } | null {
-  const m = /^settings\/([a-z-]+)(?:\/(.+))?$/.exec(url);
-  return m ? { tab: settingsTab(m[1]), sub: m[2] ?? null } : null;
+/** Where a channel's settings_url ("settings/connectors/feishu-bot" or "settings/persona#repositories") opens in the settings page. */
+export function settingsTarget(url: string): { tab: string; sub: string | null; anchor?: string } | null {
+  const hashIdx = url.indexOf("#");
+  const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const anchor = hashIdx >= 0 ? url.slice(hashIdx + 1) : "";
+  const m = /^settings\/([a-z-]+)(?:\/(.+))?$/.exec(base);
+  if (!m) return null;
+  if (anchor && !/^[a-z0-9-]+$/i.test(anchor)) return null;
+  return { tab: settingsTab(m[1]), sub: m[2] ?? null, ...(anchor ? { anchor } : {}) };
 }
 
 /** A settings tab by its name now: `plugins` (a hub or a link from before #1844 / #1845) is `extensions`. */
@@ -268,78 +274,5 @@ export function settingsTab(tab: string | null): string | null {
   return tab === "plugins" ? "extensions" : tab;
 }
 
-// ── where a message came from ────────────────────────────
-
-/** The channel a message came from, by its client_msg_id's prefix (`wechat-…`), when it is one there is. */
-export function channelOf(clientMsgId: string | undefined, list: Pick<Channel, "id" | "name" | "kind">[]): Pick<Channel, "id" | "name" | "kind"> | undefined {
-  if (!clientMsgId) return undefined;
-  const dash = clientMsgId.indexOf("-");
-  if (dash <= 0) return undefined;
-  const head = clientMsgId.slice(0, dash);
-  return list.find((c) => c.id === head && c.kind !== "app");
-}
-
-/** The name to show for a conversation's latest channel (Session.channels), "" when it has none known. */
-export function conversationChannel(ids: string[] | undefined, list: Pick<Channel, "id" | "name">[]): Pick<Channel, "id" | "name"> | undefined {
-  const id = ids?.[0];
-  return id ? list.find((c) => c.id === id) ?? { id, name: id } : undefined;
-}
-
-// The list, fetched once per hub (it changes when an extension comes or goes: the settings page reloads it), for the
-// source marks in conversations. forgetChannels() starts a new generation: a read already out when it was called is
-// not cached, and the hooks already mounted read again. A read is shared by every hook asking under the same
-// generation and features key, and cached under the key it started with.
-let cached: { key: string; list: Channel[] } | null = null;
-let inflight: { gen: number; key: string; promise: Promise<Channel[]> } | null = null;
-let generation = 0;
-const listeners = new Set<() => void>();
-
-function subscribeGeneration(on: () => void) {
-  listeners.add(on);
-  return () => void listeners.delete(on);
-}
-
-const currentGeneration = () => generation;
-
-/** The shared read for this generation and features key, started when there is none. */
-function readChannels(key: string) {
-  if (inflight && inflight.gen === generation && inflight.key === key) return inflight;
-  const run = { gen: generation, key, promise: listChannels() };
-  inflight = run;
-  run.promise.then((l) => {
-    if (run.gen === generation) cached = { key: run.key, list: l };
-  }, () => {}).finally(() => {
-    if (inflight === run) inflight = null;
-  });
-  return run;
-}
-
-/** The channels as the conversations need them (names for the source marks); [] on a hub without them. */
-export function useChannels(): Channel[] {
-  const has = useStore((s) => s.features.includes("channels"));
-  const key = useStore((s) => s.features.join(","));
-  // The third argument is the server snapshot: renderToString (used by the bubble tests) needs one.
-  const gen = useSyncExternalStore(subscribeGeneration, currentGeneration, currentGeneration);
-  const [list, setList] = useState<Channel[]>(() => (cached && cached.key === key ? cached.list : []));
-  useEffect(() => {
-    if (!has) return;
-    if (cached?.key === key) {
-      setList(cached.list);
-      return;
-    }
-    let live = true;
-    readChannels(key).promise.then((l) => {
-      if (live) setList(l);
-    }, () => {});
-    return () => void (live = false);
-  }, [has, key, gen]);
-  return has ? list : [];
-}
-
-/** Forget the list (the settings page changed something): drop the read in flight and have mounted hooks read again. */
-export function forgetChannels() {
-  cached = null;
-  inflight = null;
-  generation++;
-  for (const on of listeners) on();
-}
+// The list and the source marks conversations draw live in channel-source.ts, off Settings' code (first screen).
+export { channelOf, conversationChannel, forgetChannels, listChannels, useChannels } from "./channel-source";

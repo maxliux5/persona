@@ -260,6 +260,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 				b.roundWrite(open)
 				wrote = true
 				fillMigrated(open, t)
+				b.setConnectorExternalPath(open, t)
 				b.noteReceived(open, prev, nil)
 				if t.Tier != "" {
 					b.noteTriaged(open)
@@ -315,6 +316,7 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 			it.StartedAt = t.At
 		}
 		fillMigrated(it, t)
+		b.setConnectorExternalPath(it, t)
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
 			b.noteTriaged(it)
@@ -491,8 +493,11 @@ func (s *Service) replyMigrated(ctx context.Context, r inboxReplyReq) (bool, err
 	if len(changes) > 0 && it.Doc == nil {
 		return false, i18n.ErrEnglish("inbox-errors.document_only")
 	}
-	if err := s.connectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: migratedThread(&it), ItemID: it.ID, Last: it.Last,
-		Text: r.text, ClientID: clientID, Changes: changes}, r.sendID); err != nil {
+	if err := s.deliverInboxReply(ctx, r, func(ctx context.Context) error {
+		_, err := s.connectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: migratedThread(&it), ItemID: it.ID, Last: it.Last,
+			Text: r.text, Mentions: r.mentions, ClientID: clientID, Changes: changes}, r.sendID)
+		return err
+	}); err != nil {
 		return false, err
 	}
 	if clientID != "" {
@@ -507,7 +512,7 @@ func (s *Service) migratedDocStatus(ctx context.Context, it *InboxItem, ch DocCh
 	b.mu.Lock()
 	thread, itemID, last := migratedThread(it), it.ID, it.Last
 	b.mu.Unlock()
-	if err := s.connectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: thread, ItemID: itemID, Last: last,
+	if _, err := s.connectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: thread, ItemID: itemID, Last: last,
 		Changes: []connector.StatusChange{{Ref: ch.Ref, Field: ch.Field, Value: ch.Value}}}, ""); err != nil {
 		return InboxItem{}, err
 	}
